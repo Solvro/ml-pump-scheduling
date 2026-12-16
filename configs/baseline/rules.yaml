@@ -1,1 +1,5 @@
-name: rules   # reguły poziomowe on/off z histerezą
+# Reguły poziomowe zbiorników, on/off z histerezą (docs/baselines/level_rules.md)
+_target_: pump_scheduling.baselines.LevelRules
+low: 0.2    # pompa włącza się, gdy jej zbiornik spadnie do 20% zakresu
+high: 0.8   # i wyłącza, gdy dojdzie do 80% (progi jak w oryginalnym Net1)
+pump_tank: ${oc.select:network.pump_tank,null}   # pompa -> zbiornik; null = najbliższy zbiornik

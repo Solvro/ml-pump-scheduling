@@ -1,4 +1,6 @@
-# Ewaluacja wytrenowanej polityki albo baseline'u na wybranej sieci.
+# Ocena baseline'u na dniach testowych, np.:
+#   uv run scripts/evaluate.py baseline=mpc days=5
+# Wyniki dla każdej doby trafiają do outputs/<data>/<godzina>/results.csv.
 defaults:
   - network: net3
   - env: default
@@ -6,5 +8,6 @@ defaults:
   - baseline: rules
   - _self_
 
-checkpoint: null   # ścieżka do polityki; null = oceniamy baseline
-seed: 0
+checkpoint: null   # ścieżka do polityki RL; ocena polityk jeszcze niezaimplementowana (issue #1)
+days: 30           # protokół: co najmniej 30 dni testowych
+seed: 1000         # doby testowe to seedy seed..seed+days-1, te same dla wszystkich metod

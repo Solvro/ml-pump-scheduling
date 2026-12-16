@@ -90,6 +90,21 @@ class PumpSchedulingEnv(gym.Env):
         reward_weights: Mapping[str, float] | None = None,
     ):
         super().__init__()
+        self._init_args = dict(
+            network=network,
+            pressure_min_m=pressure_min_m,
+            pressure_max_m=pressure_max_m,
+            step_s=step_s,
+            horizon_h=horizon_h,
+            action_type=action_type,
+            speed_range=speed_range,
+            tariff=tariff,
+            pdd=pdd,
+            demand=demand,
+            init_tank_level_frac=init_tank_level_frac,
+            tank_bound_tol=tank_bound_tol,
+            reward_weights=reward_weights,
+        )
         if (horizon_h * 3600) % step_s:
             raise ValueError("horizon_h * 3600 musi być wielokrotnością step_s")
         if action_type not in ("onoff", "speed"):
@@ -198,35 +213,62 @@ class PumpSchedulingEnv(gym.Env):
 
     # ------------------------------------------------------------------ API Gymnasium
 
+    def clone(self, **overrides: Any) -> PumpSchedulingEnv:
+        """Nowe, niezależne środowisko z tymi samymi ustawieniami, np. model do planowania w MPC i GA."""
+        return PumpSchedulingEnv(**{**self._init_args, **overrides})
+
     def reset(self, *, seed: int | None = None, options: dict[str, Any] | None = None):
+        """Start doby. ``options`` pozwala wystartować z zadanego stanu (np. model w MPC):
+
+        - ``demand_scenario``: (mnożnik całej sieci, mnożniki węzłów) zamiast losowania,
+        - ``tank_levels``: poziomy startowe zbiorników jako ułamki zakresu [min, max],
+        - ``start_time_s``: godzina startu w sekundach od północy (przesuwa wzorce popytu i taryfę),
+        - ``pump_on``, ``pump_speed``: stan pomp przed pierwszym krokiem (liczenie przełączeń),
+        - ``final_level_target``: poziomy, poniżej których nie wolno skończyć epizodu (domyślnie startowe).
+        """
         super().reset(seed=seed)
+        options = options or {}
         rng = self.np_random
         ep = self._ep
 
         # Scenariusz popytu na tę dobę: wspólny mnożnik + mnożniki węzłów.
-        self._episode_scale = max(0.0, 1.0 + rng.normal(0.0, self.demand_cfg["episode_scale_std"]))
-        self._node_scale = np.clip(1.0 + rng.normal(0.0, self.demand_cfg["node_scale_std"], len(self.node_ids)), 0.0, None)
+        if "demand_scenario" in options:
+            episode_scale, node_scale = options["demand_scenario"]
+            self._episode_scale = float(episode_scale)
+            self._node_scale = np.asarray(node_scale, dtype=np.float64).copy()
+        else:
+            self._episode_scale = max(0.0, 1.0 + rng.normal(0.0, self.demand_cfg["episode_scale_std"]))
+            self._node_scale = np.clip(
+                1.0 + rng.normal(0.0, self.demand_cfg["node_scale_std"], len(self.node_ids)), 0.0, None
+            )
         for i, bases in self._base_demands.items():
             for d, base in enumerate(bases, start=1):
                 ep.setbasedemand(i + 1, d, base * self._node_scale[i])
         ep.setoption(C.EN_DEMANDMULT, self._demand_mult * self._episode_scale)
 
-        levels = self._tank_init
-        if self.init_tank_level_frac is not None:
+        span = self._tank_max - self._tank_min
+        if "tank_levels" in options:
+            levels = self._tank_min + np.asarray(options["tank_levels"], dtype=np.float64) * span
+        elif self.init_tank_level_frac is not None:
             lo, hi = self.init_tank_level_frac
-            levels = self._tank_min + rng.uniform(lo, hi, len(self._tank)) * (self._tank_max - self._tank_min)
+            levels = self._tank_min + rng.uniform(lo, hi, len(self._tank)) * span
+        else:
+            levels = self._tank_init
         for i, level in zip(self._tank, levels):
             ep.setnodevalue(i + 1, C.EN_TANKLEVEL, float(level))
 
+        self._t0 = int(options.get("start_time_s", 0))
+        ep.set_pattern_start_time(self._t0)
         ep.initH(C.EN_INITFLOW)  # zeruje przepływy: ta sama doba daje identyczne wyniki
         self._k, self._t = 0, 0
-        self._on = self._pump_init_on.copy()
-        self._speed = self._on.astype(np.float64)
+        self._on = np.asarray(options.get("pump_on", self._pump_init_on), dtype=bool).copy()
+        self._speed = np.asarray(options.get("pump_speed", self._on.astype(np.float64)), dtype=np.float64).copy()
         self._apply(self._on, self._speed)
         ep.runH()  # stan na starcie przy pompach z pliku .inp; pierwszy krok przeliczy go z akcją agenta
         self._read_hydraulics()
-        self._level0 = self._tank_frac()
-        return self._observe(), {"time_h": 0.0, "tank_levels": self._level0.copy()}
+        levels = self._tank_frac()
+        self._final_target = np.asarray(options.get("final_level_target", levels), dtype=np.float64).copy()
+        return self._observe(), {"time_h": self._t0 / 3600.0, "tank_levels": levels}
 
     def step(self, action):
         on, speed = self._parse_action(action)
@@ -263,7 +305,7 @@ class PumpSchedulingEnv(gym.Env):
         self._k += 1
         terminated = self._k >= self.n_steps
 
-        price = self._price(t_start)
+        price = self._price(self._t0 + t_start)
         energy_cost = float(energy_kwh.sum()) * price
         energy_cost_norm = energy_cost / self._energy_ref
         pressure_deficit = _mean(np.clip(self.pressure_min - p_low, 0.0, None)) / self.pressure_min
@@ -273,7 +315,7 @@ class PumpSchedulingEnv(gym.Env):
         tol = self.tank_bound_tol
         tank_violations = int(np.sum((levels <= tol) | (levels >= 1.0 - tol)))
         tank_term = tank_violations / max(len(self._tank), 1)
-        final_deficit = _mean(np.clip(self._level0 - levels, 0.0, None)) if terminated else 0.0
+        final_deficit = _mean(np.clip(self._final_target - levels, 0.0, None)) if terminated else 0.0
 
         w = self.weights
         reward = -(
@@ -284,7 +326,7 @@ class PumpSchedulingEnv(gym.Env):
             + w["final_level"] * final_deficit
         )
         info = {
-            "time_h": t_end / 3600.0,
+            "time_h": (self._t0 + t_end) / 3600.0,
             "price": price,
             "energy_kwh": float(energy_kwh.sum()),
             "energy_cost": energy_cost,
@@ -301,6 +343,40 @@ class PumpSchedulingEnv(gym.Env):
             "cost":pressure_deficit + pressure_excess + tank_term + final_deficit,
         }
         return self._observe(), float(reward), terminated, False, info
+
+    # ------------------------------------------------------------------ stan bieżący (dla baseline'ów)
+
+    @property
+    def time_s(self) -> int:
+        """Czas od północy dnia, w którym zaczął się epizod [s]."""
+        return self._t0 + self._t
+
+    @property
+    def step_index(self) -> int:
+        return self._k
+
+    @property
+    def tank_levels(self) -> np.ndarray:
+        """Bieżące poziomy zbiorników jako ułamki zakresu [min, max], w kolejności ``tank_ids``."""
+        return self._tank_frac()
+
+    @property
+    def final_level_target(self) -> np.ndarray:
+        """Poziomy, poniżej których nie wolno skończyć epizodu (domyślnie poziomy z jego startu)."""
+        return self._final_target.copy()
+
+    @property
+    def pump_on(self) -> np.ndarray:
+        return self._on.copy()
+
+    @property
+    def pump_speed(self) -> np.ndarray:
+        return self._speed.copy()
+
+    @property
+    def demand_scenario(self) -> tuple[float, np.ndarray]:
+        """Rzeczywisty scenariusz popytu tej doby: (mnożnik całej sieci, mnożniki węzłów)."""
+        return self._episode_scale, self._node_scale.copy()
 
     def close(self) -> None:
         if self._ep is not None:
@@ -345,7 +421,7 @@ class PumpSchedulingEnv(gym.Env):
         return float(self.tariff[int(t // 3600) % len(self.tariff)])
 
     def _forecast(self) -> np.ndarray:
-        k = min(self._k, self.n_steps - 1)
+        k = (self._t0 // self.step_s + min(self._k, self.n_steps - 1)) % len(self._expected)
         actual = self._expected[k] * self._node_scale * self._episode_scale
         noise = self.np_random.normal(0.0, self.demand_cfg["forecast_noise_std"], actual.shape)
         return np.clip(actual * (1.0 + noise), 0.0, None)
@@ -373,14 +449,15 @@ class PumpSchedulingEnv(gym.Env):
         edges[self._pump, 7] = self._pump_head_nom / 100.0
         edges[self._pump, 8] = self._pump_flow_nom / self._demand_scale
 
-        hour = self._t / 3600.0
+        now = self._t0 + self._t
+        hour = now / 3600.0
         price_max = float(self.tariff.max())
         globals_ = np.array(
             [
                 np.sin(2 * np.pi * hour / 24),
                 np.cos(2 * np.pi * hour / 24),
-                self._price(self._t) / price_max,
-                self._price(self._t + self.step_s) / price_max,
+                self._price(now) / price_max,
+                self._price(now + self.step_s) / price_max,
                 (self.n_steps - self._k) / self.n_steps,
             ],
             dtype=np.float32,
