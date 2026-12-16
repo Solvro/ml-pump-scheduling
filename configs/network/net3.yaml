@@ -3,3 +3,6 @@ name: net3
 source: Net3          # nazwa z biblioteki WNTR albo ścieżka do pliku .inp
 pressure_min_m: 20
 pressure_max_m: 80
+# Dla reguł poziomowych: pompa -> zbiornik, który nią steruje. Z oryginalnych reguł Net3
+# (pompa 335 wg zbiornika 1); pompa 10 była sterowana zegarem, więc dostaje najbliższy zbiornik.
+pump_tank: {"335": "1"}

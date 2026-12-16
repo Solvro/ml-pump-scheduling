@@ -1,0 +1,8 @@
+# GA offline: harmonogram całej doby przy pełnej wiedzy o popycie (docs/baselines/ga_nsga2.md)
+_target_: pump_scheduling.baselines.OfflineGA
+algorithm: ga        # jedno kryterium: nagroda środowiska (koszt + ważone kary)
+pop_size: 50
+n_gen: 60
+speed_levels: null   # tylko dla env.action_type=speed
+pump_tank: ${oc.select:network.pump_tank,null}   # mapa reguł poziomowych dla osobnika startowego
+seed: 0
