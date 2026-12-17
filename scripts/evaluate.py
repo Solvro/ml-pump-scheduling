@@ -1,4 +1,4 @@
-"""Ocena baseline'u na dniach testowych: metryki z protokołu dla każdej doby, średnia i odchylenie."""
+"""Ocena baseline'u albo polityki RL na dobach testowych: metryki z protokołu dla każdej doby, średnia i odchylenie."""
 
 import csv
 from pathlib import Path
@@ -11,6 +11,7 @@ from omegaconf import DictConfig
 
 from pump_scheduling.baselines import run_day
 from pump_scheduling.env import make_env
+from pump_scheduling.rl import load_policy
 
 COLUMNS = {
     "reward": "nagroda",
@@ -28,11 +29,14 @@ COLUMNS = {
 
 @hydra.main(version_base="1.3", config_path="../configs", config_name="evaluate")
 def main(cfg: DictConfig) -> None:
-    if cfg.checkpoint is not None:
-        raise NotImplementedError("Ocena polityk RL nie jest jeszcze zaimplementowana (issue #1)")
     env = make_env(cfg.network, cfg.env)
-    baseline = instantiate(cfg.baseline)
-    print(f"{type(baseline).__name__} na sieci {cfg.network.name}, {cfg.days} dób (seedy od {cfg.seed})")
+    if cfg.checkpoint is not None:
+        baseline = load_policy(cfg.checkpoint)  # polityka deterministyczna
+        name = f"polityka {cfg.checkpoint}"
+    else:
+        baseline = instantiate(cfg.baseline)
+        name = type(baseline).__name__
+    print(f"{name} na sieci {cfg.network.name}, {cfg.days} dób (seedy od {cfg.seed})")
     print("doba | " + " | ".join(COLUMNS.values()))
     rows = []
     try:

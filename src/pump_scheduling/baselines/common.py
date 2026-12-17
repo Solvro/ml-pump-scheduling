@@ -9,19 +9,23 @@ import numpy as np
 
 from pump_scheduling.env import PumpSchedulingEnv
 
-SUMMED_METRICS = ("energy_kwh", "energy_cost", "pressure_violations", "tank_violations", "switches")
+# Metryki sumowane po krokach doby.
+SUMMED_METRICS = (
+    "energy_kwh", "energy_cost", "pressure_violations", "tank_violations", "switches",
+    "demand_m3", "unmet_m3", "leak_m3",
+)  # fmt: skip
 
 
 class Baseline(Protocol):
     """Sterownik pomp. ``reset`` wołamy na początku doby (po ``env.reset``), ``act`` w każdym kroku.
 
-    Baseline czyta stan bezpośrednio ze środowiska (``env.tank_levels``, ``env.time_s`` ...),
-    a nie z obserwacji dla RL.
+    ``act`` dostaje środowisko i bieżącą obserwację. Baseline'y czytają stan bezpośrednio ze środowiska
+    (``env.tank_levels``, ``env.time_s`` ...), a polityki RL z obserwacji.
     """
 
     def reset(self, env: PumpSchedulingEnv) -> None: ...
 
-    def act(self, env: PumpSchedulingEnv) -> np.ndarray: ...
+    def act(self, env: PumpSchedulingEnv, obs: dict[str, np.ndarray]) -> np.ndarray: ...
 
 
 def action_levels(env: PumpSchedulingEnv, speed_levels: list[float] | None) -> np.ndarray:
@@ -33,15 +37,29 @@ def action_levels(env: PumpSchedulingEnv, speed_levels: list[float] | None) -> n
     return np.asarray(speed_levels, dtype=np.float64)
 
 
-def current_state(env: PumpSchedulingEnv, demand_scenario: tuple[float, np.ndarray] | None = None) -> dict[str, Any]:
-    """Bieżący stan środowiska jako ``options`` do ``reset`` modelu planującego."""
+def current_state(env: PumpSchedulingEnv, demand: str = "perfect", events: str = "hindsight") -> dict[str, Any]:
+    """Bieżący stan środowiska jako ``options`` do ``reset`` modelu planującego.
+
+    ``demand``: ``"perfect"`` = rzeczywisty popyt doby, ``"forecast"`` = prognoza doby
+    (ta sama, z której korzysta obserwacja RL).
+    ``events``: ``"hindsight"`` = wszystkie zdarzenia doby, także przyszłe; ``"known"`` = tylko zdarzenia
+    trwające teraz, przy założeniu, że potrwają do końca horyzontu (nie wiadomo, kiedy usuną awarię).
+    """
+    if demand not in ("perfect", "forecast") or events not in ("hindsight", "known"):
+        raise ValueError("demand: perfect|forecast, events: hindsight|known")
+    if events == "hindsight":
+        day_events = env.events
+    else:
+        now_h = env.time_s / 3600.0
+        day_events = [{**e, "end_h": float("inf")} for e in env.events if e["start_h"] <= now_h < e["end_h"]]
     return {
-        "demand_scenario": demand_scenario if demand_scenario is not None else env.demand_scenario,
+        "demand_scenario": env.demand_scenario if demand == "perfect" else env.demand_forecast,
         "tank_levels": env.tank_levels,
         "start_time_s": env.time_s,
         "pump_on": env.pump_on,
         "pump_speed": env.pump_speed,
         "final_level_target": env.final_level_target,  # koniec horyzontu porównujemy ze startem doby
+        "events": day_events,
     }
 
 
@@ -85,32 +103,61 @@ class PlanningModel:
         self.env.close()
 
 
-def run_day(env: PumpSchedulingEnv, baseline: Baseline, seed: int) -> dict[str, float]:
-    """Jedna doba testowa: metryki z protokołu, czas planowania przed dobą i średni czas decyzji."""
-    env.reset(seed=seed)
+def run_day(
+    env: PumpSchedulingEnv, baseline: Baseline, seed: int, options: dict[str, Any] | None = None
+) -> dict[str, float]:
+    """Jedna doba: metryki z protokołu (docs/benchmark/README.md), czas planowania i czasy decyzji.
+
+    ``options`` trafia do ``env.reset``, np. zdarzenia doby ze scenariusza benchmarku.
+    """
+    obs, _ = env.reset(seed=seed, options=options)
     start = time.perf_counter()
     baseline.reset(env)
     plan_s = time.perf_counter() - start
 
     row = dict.fromkeys(("reward", *SUMMED_METRICS), 0.0)
-    decision_s, unmet, warning_steps = [], [], 0
+    pump_switches = np.zeros(len(env.pump_ids), dtype=np.int64)
+    min_pressure, max_pressure, peak_kw = np.inf, -np.inf, 0.0
+    decision_s, warning_steps = [], 0
     while True:
         start = time.perf_counter()
-        action = baseline.act(env)
+        action = baseline.act(env, obs)
         decision_s.append(time.perf_counter() - start)
-        _, reward, terminated, truncated, info = env.step(action)
+        obs, reward, terminated, truncated, info = env.step(action)
         row["reward"] += reward
         for key in SUMMED_METRICS:
             row[key] += info[key]
-        unmet.append(info["unmet_demand_frac"])
+        pump_switches += info["pump_switches"]
+        min_pressure = min(min_pressure, info["min_pressure_m"])
+        max_pressure = max(max_pressure, info["max_pressure_m"])
+        peak_kw = max(peak_kw, info["peak_power_kw"])
         warning_steps += bool(info["epanet_warnings"])
         if terminated or truncated:
             break
+    step_h = env.step_s / 3600.0
+    decision_ms = 1000.0 * np.asarray(decision_s)
     row.update(
+        adjusted_cost=row["energy_cost"] + info["refill_cost"],
+        refill_cost=info["refill_cost"],
+        pressure_violation_node_hours=row["pressure_violations"] * step_h,
+        tank_violation_hours=row["tank_violations"] * step_h,
+        min_pressure_m=min_pressure,
+        max_pressure_m=max_pressure,
+        peak_power_kw=peak_kw,
+        max_pump_switches=int(pump_switches.max()),
         final_level_deficit=info["final_level_deficit"],
-        unmet_demand_frac=float(np.mean(unmet)),
+        final_level_deficit_max=info["final_level_deficit_max"],
+        final_volume_deficit_m3=info["final_volume_deficit_m3"],
+        unmet_demand_frac=row["unmet_m3"] / row["demand_m3"] if row["demand_m3"] > 0 else 0.0,
+        feasible=int(
+            row["pressure_violations"] == 0
+            and row["tank_violations"] == 0
+            and info["final_level_deficit_max"] <= env.tank_bound_tol
+        ),
         epanet_warning_steps=warning_steps,
-        decision_ms=1000.0 * float(np.mean(decision_s)),
+        decision_ms=float(decision_ms.mean()),
+        decision_ms_p95=float(np.percentile(decision_ms, 95)),
+        decision_ms_max=float(decision_ms.max()),
         plan_s=plan_s,
     )
     return row

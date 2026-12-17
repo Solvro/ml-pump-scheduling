@@ -30,7 +30,7 @@ NODE_FEATURES = (
     "pressure",  # ciśnienie / pressure_max, tylko złącza
     "tank_level",  # poziom zbiornika jako ułamek zakresu [min, max]
     "tank_capacity",  # pojemność użyteczna zbiornika / dobowy popyt sieci
-    "demand_forecast",  # zaszumiona prognoza popytu na bieżący krok / największy popyt węzła
+    "demand_forecast",  # prognoza popytu na bieżący krok (z prognozy doby) / największy popyt węzła
 )
 EDGE_FEATURES = (
     "is_pipe",
@@ -51,6 +51,13 @@ GLOBAL_FEATURES = ("hour_sin", "hour_cos", "price_now", "price_next", "time_left
 EPANET_WARNINGS = range(1, 7)
 
 DEFAULT_DEMAND = {"episode_scale_std": 0.0, "node_scale_std": 0.0, "forecast_noise_std": 0.0}
+
+# Zdarzenia doby (reset(options={"events": [...]})), czasy w godzinach od północy doby epizodu:
+#   {"type": "pump_outage", "pump": id, "start_h": 6, "end_h": 12}       pompa niedostępna (wymuszone wyłączenie)
+#   {"type": "fire", "node": id, "flow_lps": 40, "start_h": 9, "end_h": 11}   dodatkowy stały pobór wody
+#   {"type": "leak", "node": id, "emitter": 2.0, "start_h": 3, "end_h": 24}   wyciek: emiter q = C * p^0.5 [L/s]
+# Zdarzenie działa od początku kroku, w którym wypada start_h, do kroku, w którym wypada end_h.
+EVENT_TYPES = ("pump_outage", "fire", "leak")
 DEFAULT_REWARD_WEIGHTS = {"pressure": 10.0, "tank": 1.0, "switch": 0.05, "final_level": 10.0}
 
 
@@ -136,6 +143,11 @@ class PumpSchedulingEnv(gym.Env):
         self._read_static(wn)
         self._ep.openH()
         self._probe_pumps()
+        self._events: list[dict[str, Any]] = []
+        self._available = np.ones(len(self._pump), dtype=bool)
+        self._fire_demand: dict[int, int] = {}  # węzeł -> indeks kategorii popytu pożarowego
+        self._leak_nodes: set[int] = set()
+        self._fc_scale, self._fc_node_scale = 1.0, np.ones(len(self.node_ids))
 
         n, e, p = len(self.node_ids), len(self.link_ids), len(self.pump_ids)
         self.observation_space = spaces.Dict(
@@ -175,13 +187,14 @@ class PumpSchedulingEnv(gym.Env):
             np.array([ep.getlinknodes(i + 1) for i in range(len(self.link_ids))], dtype=np.int64).T - 1
         )
 
-        self._elevation = ep.getnodevalues_numpy(C.EN_ELEVATION).astype(np.float64)
+        self._elevation = self._node_values(C.EN_ELEVATION).astype(np.float64)
         self._tank_min = np.array([ep.get_tank_min_level(i + 1) for i in self._tank])
         self._tank_max = np.array([ep.get_tank_max_level(i + 1) for i in self._tank])
         self._tank_init = np.array([ep.getnodevalue(i + 1, C.EN_TANKLEVEL) for i in self._tank])
         tank_volume = np.array([ep.get_tank_max_vol(i + 1) - ep.get_tank_min_vol(i + 1) for i in self._tank])
-        self._pipe_length = ep.getlinkvalues_numpy(C.EN_LENGTH).astype(np.float64)
-        self._pipe_diameter = ep.getlinkvalues_numpy(C.EN_DIAMETER).astype(np.float64) / 1000.0  # mm -> m
+        self._tank_volume_m3 = tank_volume
+        self._pipe_length = self._link_values(C.EN_LENGTH).astype(np.float64)
+        self._pipe_diameter = self._link_values(C.EN_DIAMETER).astype(np.float64) / 1000.0  # mm -> m
         self._pump_init_on = np.array([ep.getlinkvalue(i + 1, C.EN_INITSTATUS) > 0 for i in self._pump])
 
         # Popyt: wartości bazowe (do losowania scenariuszy) i nominalny przebieg w czasie.
@@ -205,11 +218,15 @@ class PumpSchedulingEnv(gym.Env):
         ones = np.ones(len(self._pump))
         self._apply(ones.astype(bool), ones)
         ep.runH()
-        self._pump_power_nom = np.maximum(ep.getlinkvalues_numpy(C.EN_ENERGY)[self._pump], 1e-6)  # kW
-        self._pump_flow_nom = np.abs(ep.getlinkvalues_numpy(C.EN_FLOW)[self._pump])  # L/s
-        self._pump_head_nom = np.abs(ep.getlinkvalues_numpy(C.EN_HEADLOSS)[self._pump])  # m
+        self._pump_power_nom = np.maximum(self._link_values(C.EN_ENERGY)[self._pump], 1e-6)  # kW
+        self._pump_flow_nom = np.abs(self._link_values(C.EN_FLOW)[self._pump])  # L/s
+        self._pump_head_nom = np.abs(self._link_values(C.EN_HEADLOSS)[self._pump])  # m
         # koszt kroku, gdy wszystkie pompy pracują nominalnie przy najwyższej cenie
         self._energy_ref = float(self._pump_power_nom.sum()) * self.step_s / 3600.0 * float(self.tariff.max())
+        # energia na m3 wody przy nominalnej pracy pomp (do wyceny brakującej wody w zbiornikach)
+        self._refill_kwh_per_m3 = float(self._pump_power_nom.sum()) / max(float(self._pump_flow_nom.sum()) * 3.6, 1e-9)
+        pressure = self._node_values(C.EN_PRESSURE)[self._demand_nodes]
+        self._typical_pressure = float(np.mean(np.clip(pressure, 0.0, None)))  # m, do skalowania wycieków
 
     # ------------------------------------------------------------------ API Gymnasium
 
@@ -224,7 +241,13 @@ class PumpSchedulingEnv(gym.Env):
         - ``tank_levels``: poziomy startowe zbiorników jako ułamki zakresu [min, max],
         - ``start_time_s``: godzina startu w sekundach od północy (przesuwa wzorce popytu i taryfę),
         - ``pump_on``, ``pump_speed``: stan pomp przed pierwszym krokiem (liczenie przełączeń),
-        - ``final_level_target``: poziomy, poniżej których nie wolno skończyć epizodu (domyślnie startowe).
+        - ``final_level_target``: poziomy, poniżej których nie wolno skończyć epizodu (domyślnie startowe),
+        - ``episode_scale``: wspólny mnożnik popytu zamiast losowanego (mnożniki węzłów nadal losowane),
+        - ``demand_forecast``: (mnożnik, mnożniki węzłów) prognozy doby zamiast losowanej,
+        - ``events``: zdarzenia doby (awaria pompy, pożar, wyciek), patrz ``EVENT_TYPES``.
+
+        Prognoza popytu doby to rzeczywisty scenariusz z szumem ``forecast_noise_std``, losowana raz
+        na dobę. Z niej korzysta obserwacja RL i MPC (``demand_forecast``), więc metody mają tę samą informację.
         """
         super().reset(seed=seed)
         options = options or {}
@@ -241,6 +264,8 @@ class PumpSchedulingEnv(gym.Env):
             self._node_scale = np.clip(
                 1.0 + rng.normal(0.0, self.demand_cfg["node_scale_std"], len(self.node_ids)), 0.0, None
             )
+        if "episode_scale" in options:
+            self._episode_scale = float(options["episode_scale"])
         for i, bases in self._base_demands.items():
             for d, base in enumerate(bases, start=1):
                 ep.setbasedemand(i + 1, d, base * self._node_scale[i])
@@ -257,12 +282,23 @@ class PumpSchedulingEnv(gym.Env):
         for i, level in zip(self._tank, levels):
             ep.setnodevalue(i + 1, C.EN_TANKLEVEL, float(level))
 
+        if "demand_forecast" in options:
+            fc_scale, fc_node_scale = options["demand_forecast"]
+            self._fc_scale, self._fc_node_scale = float(fc_scale), np.asarray(fc_node_scale, dtype=np.float64).copy()
+        else:
+            sigma = self.demand_cfg["forecast_noise_std"]
+            self._fc_scale = max(0.0, self._episode_scale * (1.0 + rng.normal(0.0, sigma)))
+            self._fc_node_scale = np.clip(self._node_scale * (1.0 + rng.normal(0.0, sigma, len(self.node_ids))), 0.0, None)
+
+        self._events = self._parse_events(options.get("events", ()))
         self._t0 = int(options.get("start_time_s", 0))
         ep.set_pattern_start_time(self._t0)
         ep.initH(C.EN_INITFLOW)  # zeruje przepływy: ta sama doba daje identyczne wyniki
         self._k, self._t = 0, 0
-        self._on = np.asarray(options.get("pump_on", self._pump_init_on), dtype=bool).copy()
+        self._apply_events(self._t0)
+        self._on = np.asarray(options.get("pump_on", self._pump_init_on), dtype=bool) & self._available
         self._speed = np.asarray(options.get("pump_speed", self._on.astype(np.float64)), dtype=np.float64).copy()
+        self._speed[~self._on] = 0.0
         self._apply(self._on, self._speed)
         ep.runH()  # stan na starcie przy pompach z pliku .inp; pierwszy krok przeliczy go z akcją agenta
         self._read_hydraulics()
@@ -271,8 +307,12 @@ class PumpSchedulingEnv(gym.Env):
         return self._observe(), {"time_h": self._t0 / 3600.0, "tank_levels": levels}
 
     def step(self, action):
+        self._apply_events(self._t0 + self._t)
         on, speed = self._parse_action(action)
-        switches = int(np.sum(on != self._on))
+        on &= self._available  # awaria: pompa nie ruszy niezależnie od akcji
+        speed = np.where(on, speed, 0.0)
+        pump_switches = (on != self._on).astype(np.int64)
+        switches = int(pump_switches.sum())
         self._on, self._speed = on, speed
         self._apply(on, speed)
 
@@ -282,7 +322,8 @@ class PumpSchedulingEnv(gym.Env):
         energy_kwh = np.zeros(len(self._pump))
         p_low = np.full(len(dn), np.inf)
         p_high = np.full(len(dn), -np.inf)
-        full_l = deficit_l = 0.0
+        full_l = deficit_l = leak_l = peak_kw = 0.0
+        leak_nodes = [n for n in self._leak_nodes if self._leak_active(n)]
         warning_codes: set[int] = set()
         while True:
             ep._reset_error()  # epanet-plus nie zeruje kodu ostrzeżenia po udanym wywołaniu
@@ -292,11 +333,14 @@ class PumpSchedulingEnv(gym.Env):
             self._read_hydraulics()
             p_low = np.minimum(p_low, self._pressure[dn])
             p_high = np.maximum(p_high, self._pressure[dn])
-            power_kw = ep.getlinkvalues_numpy(C.EN_ENERGY)[self._pump]
-            full = float(ep.getnodevalues_numpy(C.EN_FULLDEMAND)[dn].sum())
-            deficit = float(ep.getnodevalues_numpy(C.EN_DEMANDDEFICIT)[dn].sum())
+            power_kw = self._link_values(C.EN_ENERGY)[self._pump]
+            full = float(self._node_values(C.EN_FULLDEMAND)[dn].sum())
+            deficit = float(self._node_values(C.EN_DEMANDDEFICIT)[dn].sum())
+            leak = sum(ep.getnodevalue(n + 1, C.EN_EMITTERFLOW) for n in leak_nodes)
+            peak_kw = max(peak_kw, float(power_kw.sum()))
             dt = ep.nextH()  # przesuwa czas i aktualizuje poziomy zbiorników
             energy_kwh += power_kw * dt / 3600.0
+            leak_l += leak * dt
             full_l += full * dt
             deficit_l += deficit * dt
             if dt <= 0 or t + dt >= t_end:
@@ -315,7 +359,10 @@ class PumpSchedulingEnv(gym.Env):
         tol = self.tank_bound_tol
         tank_violations = int(np.sum((levels <= tol) | (levels >= 1.0 - tol)))
         tank_term = tank_violations / max(len(self._tank), 1)
-        final_deficit = _mean(np.clip(self._final_target - levels, 0.0, None)) if terminated else 0.0
+        shortfall = np.clip(self._final_target - levels, 0.0, None) if terminated else np.zeros(len(self._tank))
+        final_deficit = _mean(shortfall)
+        final_volume_deficit = float(shortfall @ self._tank_volume_m3)
+        refill_cost = final_volume_deficit * self._refill_kwh_per_m3 * float(self.tariff.min())
 
         w = self.weights
         reward = -(
@@ -336,8 +383,18 @@ class PumpSchedulingEnv(gym.Env):
             "pressure_excess": pressure_excess,
             "tank_violations": tank_violations,  # zbiorniki pusty/pełny na końcu kroku
             "switches": switches,
+            "pump_switches": pump_switches,  # przełączenia każdej pompy w tym kroku
+            "min_pressure_m": float(p_low.min()) if len(dn) else float("nan"),  # najniższe ciśnienie w węzłach z popytem
+            "max_pressure_m": float(p_high.max()) if len(dn) else float("nan"),
+            "peak_power_kw": peak_kw,  # największa łączna moc pomp w kroku
             "final_level_deficit": final_deficit,  # tylko w ostatnim kroku: spadek poziomów vs start doby
+            "final_level_deficit_max": float(shortfall.max()) if len(shortfall) else 0.0,
+            "final_volume_deficit_m3": final_volume_deficit,  # brakująca woda w zbiornikach na koniec doby
+            "refill_cost": refill_cost,  # koszt jej dopompowania: nominalna energia na m3 x najtańsza taryfa
             "unmet_demand_frac": deficit_l / full_l if full_l > 0 else 0.0,
+            "demand_m3": full_l / 1000.0,  # pełny popyt w kroku (z pożarem)
+            "unmet_m3": deficit_l / 1000.0,  # niedostarczona woda (PDD)
+            "leak_m3": leak_l / 1000.0,  # woda utracona przez wycieki
             "tank_levels": levels,
             "epanet_warnings": sorted(warning_codes),  # 1 = wynik niewiarygodny (solver nie zbiegł)
             "cost":pressure_deficit + pressure_excess + tank_term + final_deficit,
@@ -378,6 +435,36 @@ class PumpSchedulingEnv(gym.Env):
         """Rzeczywisty scenariusz popytu tej doby: (mnożnik całej sieci, mnożniki węzłów)."""
         return self._episode_scale, self._node_scale.copy()
 
+    @property
+    def demand_forecast(self) -> tuple[float, np.ndarray]:
+        """Prognoza popytu tej doby (z szumem), w tym samym formacie co ``demand_scenario``."""
+        return self._fc_scale, self._fc_node_scale.copy()
+
+    @property
+    def events(self) -> list[dict[str, Any]]:
+        """Zdarzenia tej doby (awarie, pożary, wycieki) w formacie opcji ``events``."""
+        return [{k: v for k, v in e.items() if not k.startswith("_")} for e in self._events]
+
+    @property
+    def pump_available(self) -> np.ndarray:
+        """Które pompy są sprawne w bieżącym kroku."""
+        return self._available.copy()
+
+    @property
+    def demand_node_ids(self) -> list[str]:
+        """Węzły z popytem (bazowy popyt > 0): na nich liczymy ciśnienia i niedobór wody."""
+        return [self.node_ids[i] for i in self._demand_nodes]
+
+    @property
+    def mean_demand_lps(self) -> float:
+        """Średni całkowity popyt sieci w dobie [L/s]."""
+        return self._demand_scale
+
+    @property
+    def typical_pressure_m(self) -> float:
+        """Średnie ciśnienie w węzłach z popytem przy wszystkich pompach włączonych [m]."""
+        return self._typical_pressure
+
     def close(self) -> None:
         if self._ep is not None:
             try:
@@ -388,6 +475,57 @@ class PumpSchedulingEnv(gym.Env):
                 shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     # ------------------------------------------------------------------ pomocnicze
+
+    def _parse_events(self, events) -> list[dict[str, Any]]:
+        parsed = []
+        for event in events:
+            e = dict(event)
+            if e.get("type") not in EVENT_TYPES:
+                raise ValueError(f"Nieznany typ zdarzenia: {e.get('type')!r}, dostępne: {EVENT_TYPES}")
+            e["start_h"] = float(e.get("start_h", 0.0))
+            e["end_h"] = float(e.get("end_h", float("inf")))
+            if e["type"] == "pump_outage":
+                e["pump"] = str(e["pump"])
+                e["_index"] = self.pump_ids.index(e["pump"])
+            else:
+                e["node"] = str(e["node"])
+                e["_index"] = self.node_ids.index(e["node"])
+            parsed.append(e)
+        return parsed
+
+    def _event_active(self, event: Mapping[str, Any], t_abs: float) -> bool:
+        return event["start_h"] * 3600.0 <= t_abs < event["end_h"] * 3600.0
+
+    def _leak_active(self, node: int) -> bool:
+        return self._ep.getnodevalue(node + 1, C.EN_EMITTER) > 0.0
+
+    def _apply_events(self, t_abs: float) -> None:
+        """Ustawia w EPANET skutki zdarzeń aktywnych w chwili ``t_abs`` (sekundy od północy doby)."""
+        ep = self._ep
+        self._available[:] = True
+        fire = dict.fromkeys(self._fire_demand, 0.0)
+        leak = dict.fromkeys(self._leak_nodes, 0.0)
+        for e in self._events:
+            if not self._event_active(e, t_abs):
+                continue
+            if e["type"] == "pump_outage":
+                self._available[e["_index"]] = False
+            elif e["type"] == "fire":
+                fire[e["_index"]] = fire.get(e["_index"], 0.0) + float(e["flow_lps"])
+            else:
+                leak[e["_index"]] = leak.get(e["_index"], 0.0) + float(e["emitter"])
+        multiplier = max(self._demand_mult * self._episode_scale, 1e-9)
+        for node, flow in fire.items():
+            if node not in self._fire_demand:  # osobna kategoria popytu ze stałym wzorcem, dodawana raz
+                if "__events" not in ep.get_all_patterns_id():
+                    ep.addpattern("__events")
+                    ep.setpattern(ep.getpatternindex("__events"), [1.0], 1)
+                ep.adddemand(node + 1, 0.0, "__events", "__fire")
+                self._fire_demand[node] = ep.getnumdemands(node + 1)
+            ep.setbasedemand(node + 1, self._fire_demand[node], flow / multiplier)
+        for node, coefficient in leak.items():
+            ep.setnodevalue(node + 1, C.EN_EMITTER, coefficient)
+            self._leak_nodes.add(node)
 
     def _parse_action(self, action) -> tuple[np.ndarray, np.ndarray]:
         a = np.asarray(action, dtype=np.float64).reshape(-1)
@@ -408,23 +546,30 @@ class PumpSchedulingEnv(gym.Env):
             else:
                 self._ep.setlinkvalue(i + 1, C.EN_STATUS, C.EN_CLOSED)
 
+    # epanet-plus 0.3.3: get{node,link}values_numpy przy każdym wywołaniu gubi bufor wyniku (wyciek ok. 8 B
+    # na element). W MPC i GA, które symulują tysiące dób, to były gigabajty, więc czytamy przez listy.
+    def _node_values(self, prop: int) -> np.ndarray:
+        return np.asarray(self._ep.getnodevalues(prop), dtype=np.float64)
+
+    def _link_values(self, prop: int) -> np.ndarray:
+        return np.asarray(self._ep.getlinkvalues(prop), dtype=np.float64)
+
     def _read_hydraulics(self) -> None:
-        self._pressure = self._ep.getnodevalues_numpy(C.EN_PRESSURE).astype(np.float64)
-        self._flow = self._ep.getlinkvalues_numpy(C.EN_FLOW).astype(np.float64)
-        self._link_open = self._ep.getlinkvalues_numpy(C.EN_STATUS) > 0
+        self._pressure = self._node_values(C.EN_PRESSURE).astype(np.float64)
+        self._flow = self._link_values(C.EN_FLOW).astype(np.float64)
+        self._link_open = self._link_values(C.EN_STATUS) > 0
 
     def _tank_frac(self) -> np.ndarray:
-        level = self._ep.getnodevalues_numpy(C.EN_PRESSURE)[self._tank]  # w zbiorniku ciśnienie = poziom wody
+        level = self._node_values(C.EN_PRESSURE)[self._tank]  # w zbiorniku ciśnienie = poziom wody
         return (level - self._tank_min) / np.maximum(self._tank_max - self._tank_min, 1e-9)
 
     def _price(self, t: float) -> float:
         return float(self.tariff[int(t // 3600) % len(self.tariff)])
 
     def _forecast(self) -> np.ndarray:
+        """Prognoza popytu węzłów na bieżący krok z prognozy doby (bez pożarów i wycieków)."""
         k = (self._t0 // self.step_s + min(self._k, self.n_steps - 1)) % len(self._expected)
-        actual = self._expected[k] * self._node_scale * self._episode_scale
-        noise = self.np_random.normal(0.0, self.demand_cfg["forecast_noise_std"], actual.shape)
-        return np.clip(actual * (1.0 + noise), 0.0, None)
+        return self._expected[k] * self._fc_node_scale * self._fc_scale
 
     def _observe(self) -> dict[str, np.ndarray]:
         nodes = np.zeros((len(self.node_ids), len(NODE_FEATURES)), np.float32)

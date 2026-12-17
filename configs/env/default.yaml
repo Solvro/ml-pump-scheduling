@@ -18,7 +18,7 @@ tariff: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
 demand:                   # niepewność popytu (odchylenia standardowe mnożników)
   episode_scale_std: 0.1  # wspólny mnożnik całej sieci na dobę
   node_scale_std: 0.05    # osobny mnożnik dla każdego węzła
-  forecast_noise_std: 0.1 # szum prognozy popytu w obserwacji
+  forecast_noise_std: 0.1 # błąd prognozy doby (mnożnik całej sieci i węzłów); prognozę widzą RL i MPC z forecast: forecast
 
 init_tank_level_frac: null  # [min, max] = losowy poziom startowy zbiorników; null = z pliku .inp
 tank_bound_tol: 0.01        # zbiornik poniżej 1% / powyżej 99% zakresu = naruszenie

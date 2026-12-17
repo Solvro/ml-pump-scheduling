@@ -27,7 +27,7 @@ class LevelRules:
         self.tank_of_pump = [self._tank_for(env, pump_id) for pump_id in env.pump_ids]
         self._on = env.pump_on
 
-    def act(self, env: PumpSchedulingEnv) -> np.ndarray:
+    def act(self, env: PumpSchedulingEnv, obs: dict | None = None) -> np.ndarray:
         levels = env.tank_levels
         for p, tank in enumerate(self.tank_of_pump):
             if tank is None:  # sieć bez zbiorników: pompa pracuje cały czas
