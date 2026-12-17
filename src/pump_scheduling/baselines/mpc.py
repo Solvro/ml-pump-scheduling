@@ -21,19 +21,15 @@ class MPC:
         self,
         horizon_h: int = 24,
         forecast: str = "perfect",
-        forecast_noise_std: float = 0.1,
         max_passes: int = 3,
         speed_levels: list[float] | None = None,
-        seed: int = 0,
     ):
-        if forecast not in ("perfect", "noisy"):
-            raise ValueError("forecast musi być 'perfect' albo 'noisy'")
+        if forecast not in ("perfect", "forecast"):
+            raise ValueError("forecast musi być 'perfect' (rzeczywisty popyt) albo 'forecast' (prognoza doby ze środowiska)")
         self.horizon_h = horizon_h
         self.forecast = forecast
-        self.forecast_noise_std = forecast_noise_std
         self.max_passes = max_passes
         self.speed_levels = speed_levels
-        self._rng = np.random.default_rng(seed)
         self._model: PlanningModel | None = None
 
     def reset(self, env: PumpSchedulingEnv) -> None:
@@ -42,8 +38,9 @@ class MPC:
         self.levels = action_levels(env, self.speed_levels)
         self._plan: np.ndarray | None = None
 
-    def act(self, env: PumpSchedulingEnv) -> np.ndarray:
-        start = current_state(env, self._demand_forecast(env))
+    def act(self, env: PumpSchedulingEnv, obs: dict | None = None) -> np.ndarray:
+        # Zdarzenia (awarie, pożary, wycieki) MPC zna dopiero, gdy się zaczną, i zakłada, że potrwają.
+        start = current_state(env, demand=self.forecast, events="known")
         n_steps, n_pumps, top = self._model.n_steps, len(env.pump_ids), len(self.levels) - 1
         # Koniec doby wypada wewnątrz horyzontu: tam też pilnujemy poziomów (ewaluacja sprawdza je o północy).
         steps_left = env.n_steps - env.step_index
@@ -61,13 +58,6 @@ class MPC:
         if self._model is not None:
             self._model.close()
             self._model = None
-
-    def _demand_forecast(self, env: PumpSchedulingEnv) -> tuple[float, np.ndarray]:
-        scale, node_scale = env.demand_scenario
-        if self.forecast == "perfect":
-            return scale, node_scale
-        noise = self._rng.normal(0.0, self.forecast_noise_std, len(node_scale) + 1)
-        return max(0.0, scale * (1.0 + noise[0])), np.clip(node_scale * (1.0 + noise[1:]), 0.0, None)
 
     def _score(self, plan: np.ndarray, start: dict) -> float:
         res = self._model.evaluate(self.levels[plan], start, check_after=self._check_after)

@@ -1,5 +1,6 @@
 # Ocena baseline'u na dniach testowych, np.:
 #   uv run scripts/evaluate.py baseline=mpc days=5
+#   uv run scripts/evaluate.py checkpoint=outputs/<data>/<godzina>/best.pt
 # Wyniki dla każdej doby trafiają do outputs/<data>/<godzina>/results.csv.
 defaults:
   - network: net3
@@ -8,6 +9,6 @@ defaults:
   - baseline: rules
   - _self_
 
-checkpoint: null   # ścieżka do polityki RL; ocena polityk jeszcze niezaimplementowana (issue #1)
+checkpoint: null   # ścieżka do polityki RL (np. outputs/.../best.pt); gdy podana, baseline jest pomijany
 days: 30           # protokół: co najmniej 30 dni testowych
 seed: 1000         # doby testowe to seedy seed..seed+days-1, te same dla wszystkich metod

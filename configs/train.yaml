@@ -1,5 +1,7 @@
-# Główny config treningu. Nadpisywanie z CLI, np.:
-#   python train.py model=mlp network=net1 seed=1
+# Trening polityki RL, np.:
+#   uv run scripts/train.py                       # GNN + PPO na Net3
+#   uv run scripts/train.py -m seed=0,1,2,3,4     # protokół: 5 seedów treningu
+# Wyniki: outputs/<data>/<godzina>/ (progress.csv, eval.csv, best.pt, last.pt).
 defaults:
   - network: net3
   - env: default
@@ -11,3 +13,5 @@ defaults:
   - experiment: null   # gotowe zestawy ustawień z configs/experiment/
 
 seed: 0
+device: auto     # auto = cuda, jeśli dostępna, inaczej cpu; na CPU trening jest ok. 10× wolniejszy
+threads: 4       # wątki PyTorcha na CPU; małe grafy nie zyskują na wielu wątkach

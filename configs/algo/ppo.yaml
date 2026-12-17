@@ -1,1 +1,19 @@
+# PPO w stylu CleanRL (docs/models/gnn_ppo.md)
 name: ppo
+total_steps: 500000     # kroki środowiska łącznie (1 krok = 1 h, doba = 24 kroki)
+n_envs: 16              # równoległe środowiska (każde z innym scenariuszem popytu)
+n_steps: 48             # kroki na środowisko w jednej iteracji (2 doby)
+epochs: 4               # przejścia po zebranych danych w iteracji
+minibatches: 4
+lr: 3.0e-4
+anneal_lr: true         # liniowy spadek lr do 0
+gamma: 1.0              # epizod to skończona doba: liczymy pełny koszt doby bez dyskonta
+gae_lambda: 0.95
+clip: 0.2
+ent_coef: 0.01
+vf_coef: 0.5
+max_grad_norm: 0.5
+normalize_reward: true  # skalowanie nagrody przez odchylenie zwrotu (jak VecNormalize)
+eval_every: 10          # co tyle iteracji walidacja deterministycznej polityki
+eval_days: 10           # doby walidacyjne: seedy eval_seed..eval_seed+eval_days-1
+eval_seed: 500          # inne niż doby testowe w configs/evaluate.yaml (od 1000)

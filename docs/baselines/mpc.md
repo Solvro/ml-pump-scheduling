@@ -13,7 +13,8 @@ Model Predictive Control, czyli sterowanie z przesuwanym horyzontem. W każdej g
 4. godzinę później planuje od nowa, już od rzeczywistego stanu.
 
 Dzięki ponownemu planowaniu MPC poprawia błędy prognozy na bieżąco. To realistyczny sterownik
-optymalizacyjny: działa online i nie wymaga wiedzy o przyszłości, jeśli dostaje zaszumioną prognozę.
+optymalizacyjny: działa online i nie wymaga wiedzy o przyszłości, jeśli dostaje prognozę zamiast
+rzeczywistego popytu (`forecast: forecast`).
 
 ## Model do planowania
 
@@ -23,7 +24,12 @@ Przed każdą symulacją model startuje od bieżącego stanu przez `reset(option
 
 - `demand_scenario`: mnożniki popytu, rzeczywiste albo z prognozy;
 - `tank_levels`, `start_time_s`, `pump_on`, `pump_speed`: stan w chwili decyzji;
-- `final_level_target`: poziomy z początku doby, z którymi porównujemy koniec horyzontu.
+- `final_level_target`: poziomy z początku doby, z którymi porównujemy koniec horyzontu;
+- `events`: zdarzenia, które właśnie trwają (awaria pompy, pożar, wyciek).
+
+Zdarzenia MPC poznaje dopiero wtedy, gdy wystąpią, i nie wie, kiedy się skończą. Trwające
+zdarzenie przyjmuje więc do końca horyzontu, a gdy minie, przestaje je uwzględniać
+(`current_state(env, events="known")`). Przyszłych zdarzeń nie zna.
 
 Przy prognozie `perfect` model odtwarza rzeczywistą dobę praktycznie dokładnie
 (różnice rzędu 1e-4 kWh i 1e-5 poziomu, sprawdzone na Net3).
@@ -59,31 +65,34 @@ Przesunięty plan z poprzedniej godziny jest zwykle już blisko optimum, więc k
 
 - `forecast: perfect`: MPC zna rzeczywisty scenariusz popytu doby, czyli mnożnik całej sieci
   i mnożniki węzłów. Pokazuje, ile daje sama optymalizacja przy idealnej prognozie.
-- `forecast: noisy`: w każdej decyzji MPC losuje prognozę `mnożnik × (1 + N(0, σ))`, osobno dla
-  całej sieci i dla każdego węzła, z `σ = forecast_noise_std`. Kształt dobowego wzorca popytu
-  z pliku `.inp` zna dokładnie.
+- `forecast: forecast`: MPC dostaje prognozę doby ze środowiska (`env.demand_forecast`). Środowisko
+  losuje ją raz na dobę przy `reset`: `mnożnik × (1 + N(0, σ))` osobno dla całej sieci i każdego
+  węzła, z `σ = demand.forecast_noise_std`. Kształt dobowego wzorca popytu z pliku `.inp` jest znany
+  dokładnie.
 
-Do ustalenia: protokół wymaga tej samej informacji o popycie dla wszystkich metod. Agent RL widzi
-zaszumioną prognozę tylko na bieżący krok (w obserwacji), a MPC potrzebuje prognozy na cały horyzont.
-Wariant `noisy` jest bliższy agentowi RL, ale nie jest z nim identyczny.
+Z tej samej prognozy doby powstaje cecha `demand_forecast` w obserwacji polityk RL, więc MPC
+z `forecast: forecast` i RL mają tę samą informację o popycie (protokół projektu). RL widzi ją tylko
+na bieżący krok, MPC na cały horyzont. Dlatego benchmark porównuje RL parami właśnie z tym wariantem
+([../benchmark/README.md](../benchmark/README.md)).
 
 ## Parametry
 
 | parametr | domyślnie | znaczenie |
 |----------|-----------|-----------|
 | `horizon_h` | 24 | długość horyzontu planowania |
-| `forecast` | `perfect` | `perfect` albo `noisy` |
-| `forecast_noise_std` | 0.1 | σ szumu prognozy dla `noisy` (jak szum prognozy w obserwacji RL) |
+| `forecast` | `perfect` | `perfect` (rzeczywisty popyt) albo `forecast` (prognoza doby ze środowiska) |
 | `max_passes` | 3 | maks. liczba przejść przeszukiwania lokalnego na decyzję |
 | `speed_levels` | `null` | poziomy prędkości dla `action_type=speed`, np. `[0, 0.7, 0.85, 1.0]` |
-| `seed` | 0 | seed szumu prognozy |
 
-Przykład: `uv run scripts/evaluate.py baseline=mpc baseline.forecast=noisy days=10`.
+Błąd prognozy ustawia się w środowisku: `env.demand.forecast_noise_std` (domyślnie 0,1).
+
+Przykład: `uv run scripts/evaluate.py baseline=mpc baseline.forecast=forecast days=10`.
 
 ## Ograniczenia
 
 - Przeszukiwanie lokalne znajduje optimum lokalne, bez gwarancji globalnego.
 - Czas decyzji rośnie z liczbą pomp i poziomów akcji: jedno przejście to
   24 × liczba pomp × (liczba poziomów − 1) symulacji doby.
-- Model to ta sama sieć co w ewaluacji. Jedynym źródłem błędu modelu jest prognoza popytu.
+- Model to ta sama sieć co w ewaluacji. Jedynymi źródłami błędu modelu są prognoza popytu
+  i nieznany przebieg zdarzeń.
   W prawdziwym wodociągu model sieci też byłby niedokładny.

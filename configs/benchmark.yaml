@@ -1,0 +1,123 @@
+# Benchmark: wszystkie metody × sieci × scenariusze, jedną komendą (docs/benchmark/README.md).
+#   uv run scripts/benchmark.py                          # cały benchmark (wznawia przerwany)
+#   uv run scripts/benchmark.py name=smoke days_limit=2  # szybki test: po 2 doby na scenariusz
+#   uv run scripts/benchmark.py report_only=true         # tylko raport z policzonych wyników
+# Wyniki: outputs/benchmark/<name>/ (results.csv, summary.csv, paired.csv, report.md, meta.json).
+# Uruchamiać z katalogu głównego repo: ścieżki out_dir i checkpoints są względne.
+defaults:
+  - env: default
+  - _self_
+
+name: default
+out_dir: outputs/benchmark/${name}
+workers: 12           # procesy równoległe (każde zadanie: jedna metoda, sieć i scenariusz)
+overwrite: false      # false = pomiń zadania, które mają już wyniki (wznawianie, dopisywanie metod)
+report_only: false
+days_limit: null      # obcina liczbę dób w każdym scenariuszu (tylko do testów)
+publish: null         # np. docs/benchmark/results.md: kopia raportu do dokumentacji
+
+# Podział sieci. Sieć treningową zapisuje checkpoint (network w configs/train.yaml); trening i strojenie
+# hiperparametrów (walidacja na dobach 500+) odbywają się tylko na sieciach spoza holdout_networks.
+# networks: sieci testowe benchmarku; metoda uczona na innej sieci jest na niej oznaczana jako zero-shot.
+# holdout_networks: tylko do testu zero-shot; checkpoint trenowany na nich przerywa benchmark błędem.
+networks: [net3, net1]
+holdout_networks: [net1]
+
+# Doby testowe: seedy seed..seed+days-1, osobne zakresy dla każdego scenariusza.
+# Godziny zdarzeń losowane z przedziałów [od, do] (włącznie), osobnym generatorem z seeda doby.
+scenarios:
+  normal:
+    description: zwykłe doby, popyt z losowym mnożnikiem całej sieci (σ = 0,1) i węzłów (σ = 0,05)
+    days: 30
+    seed: 1000
+  high_demand:
+    description: popyt wyższy o 20–30%
+    days: 10
+    seed: 2000
+    demand_scale: [1.2, 1.3]
+  low_demand:
+    description: popyt niższy o 20–30%
+    days: 10
+    seed: 3000
+    demand_scale: [0.7, 0.8]
+  low_tanks:
+    description: zbiorniki na starcie doby wypełnione w 10–30%
+    days: 10
+    seed: 4000
+    tank_levels: [0.1, 0.3]
+  pump_outage:
+    description: awaria losowej pompy na 8 h, start między 6:00 a 14:00
+    days: 10
+    seed: 5000
+    pump_outage: {duration_h: 8, start_h: [6, 14]}
+  fire:
+    description: pożar w losowym węźle, 30% średniego popytu sieci przez 3 h, start między 8:00 a 18:00
+    days: 10
+    seed: 6000
+    fire: {flow_frac: 0.3, duration_h: 3, start_h: [8, 18]}
+  leak:
+    description: wyciek w losowym węźle od godziny 0–12 do końca doby, 10% średniego popytu przy typowym ciśnieniu
+    days: 10
+    seed: 7000
+    leak: {flow_frac: 0.1, start_h: [0, 12], duration_h: null}
+
+# Metody. baseline = config z configs/baseline/ (+ overrides); checkpoints = glob checkpointów polityk RL.
+# info: jaką informację o przyszłości ma metoda; oracle: wchodzi do wyroczni do liczenia luki kosztowej;
+# effort: co trzeba przygotować, żeby użyć metody na nowej sieci.
+methods:
+  rules:
+    label: reguły poziomowe
+    kind: reguły
+    info: tylko bieżący stan
+    baseline: rules
+    effort: progi i przypisanie pomp do zbiorników
+  mpc_forecast:
+    label: MPC 24 h, prognoza
+    kind: optymalizacja online
+    info: prognoza doby, zdarzenia gdy wystąpią
+    baseline: mpc
+    overrides: {forecast: forecast}
+    effort: skalibrowany model hydrauliczny i prognoza popytu
+  mpc_perfect:
+    label: MPC 24 h, idealny popyt
+    kind: optymalizacja online
+    info: rzeczywisty popyt, zdarzenia gdy wystąpią
+    baseline: mpc
+    overrides: {forecast: perfect}
+    effort: jak MPC; wariant wzorcowy, niewykonalny w praktyce
+  ga:
+    label: GA offline
+    kind: optymalizacja offline
+    info: pełna wiedza o dobie
+    baseline: ga
+    oracle: true
+    effort: niewykonalny w praktyce (zna przyszłość); punkt odniesienia
+  nsga2:
+    label: NSGA-II offline
+    kind: optymalizacja offline
+    info: pełna wiedza o dobie
+    baseline: nsga2
+    oracle: true
+    effort: niewykonalny w praktyce (zna przyszłość); punkt odniesienia
+  gnn_ppo:
+    label: GNN + PPO
+    kind: RL
+    info: bieżący stan, prognoza na bieżącą godzinę
+    checkpoints: outputs/gnn_ppo_net3/seed*/best.pt
+    effort: trening na sieci (albo zero-shot na nowej)
+
+# Metoda odniesienia do porównań parami: realny konkurent RL (online, ta sama prognoza).
+reference: mpc_forecast
+
+# Pomiar czasu decyzji: osobno, sekwencyjnie, jeden wątek CPU (days: 0 = pomiń pomiar).
+# devices: urządzenia dla polityk RL (cuda pomijane, gdy niedostępne); baseline'y liczą tylko na CPU.
+timing:
+  scenario: normal
+  days: 3
+  warmup_days: 1
+  devices: [cpu, cuda]
+
+hydra:
+  run:
+    dir: ${out_dir}/hydra
+  output_subdir: null

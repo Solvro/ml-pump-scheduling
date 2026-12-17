@@ -14,12 +14,13 @@ The full proposal (Polish) is `.local/Projekt GNN + RL do sterowania pompami w s
 
 The most extensive approach in the proposal is this training loop (the proposal's diagram): network generator (ACCEL, edits networks with high regret) → EPANET simulator stepped hour by hour → GNN policy (PPO/SAC, per-pump action head with shared weights, critic = global graph pooling) → safety filter (action masking + fallback to tank-level rules) → simulator. Regret is computed against a MILP oracle schedule.
 
-Roadmap = GitHub issues #1–#5 in `Solvro/RL-GNN-in-pump-scheduling`:
+Roadmap = GitHub issues in `Solvro/ml-pump-scheduling` (renamed from `RL-GNN-in-pump-scheduling`; the old URL redirects):
 - #1 MLP policy (PPO) on one network;
 - #2 baselines: tank-level rules, hindsight MILP oracle, 24 h MPC, GA/NSGA-II;
 - #3 network generator;
 - #4 GNN policy trained on generated networks, zero-shot test;
-- #5 documentation.
+- #5 documentation;
+- #7 unified metrics and benchmarking protocol.
 
 Evaluation protocol from the proposal:
 - at least 5 training seeds and at least 30 test days, including extreme days and failure scenarios (pump failure, fire, leak);
@@ -31,10 +32,13 @@ Metrics: energy cost, % gap to MILP, pressure violations (node-hours), tank and 
 
 ## Commands
 
-- `uv sync`: install. Python 3.13. The package `src/pump_scheduling` is built with `uv_build` (`module-name` in `pyproject.toml`).
+- `uv sync`: install. Python 3.13. The package `src/pump_scheduling` is built with `uv_build` (`module-name` in `pyproject.toml`). On Windows, `[tool.uv.sources]` pulls torch from the PyTorch CUDA 13.2 index; elsewhere torch comes from PyPI.
 - `uv add <pkg>`: add a dependency. Use uv, not pip.
 - `uv run python -c "from pump_scheduling.env import PumpSchedulingEnv; ..."`: quick manual check of the environment.
-- `uv run scripts/evaluate.py baseline=<rules|mpc|ga|nsga2> days=N`: evaluate a baseline on test days (`seed`..`seed+days-1`). Prints per-day metrics and mean ± std, and writes `results.csv` to `outputs/<date>/<time>/`. Hydra overrides work as usual (`network=net1`, `baseline.forecast=noisy`); `-m baseline=ga,nsga2` runs several and writes to `multirun/`.
+- `uv run scripts/train.py [seed=N] [algo.total_steps=...]`: train the GNN policy with PPO (`configs/train.yaml`). Writes `progress.csv`, `eval.csv`, `best.pt` and `last.pt` to the Hydra output dir. `-m seed=0,1,2,3,4` gives the protocol's 5 training seeds.
+- `uv run scripts/evaluate.py checkpoint=<path>/best.pt`: evaluate a trained policy on the test days, same metrics as baselines.
+- `uv run scripts/evaluate.py baseline=<rules|mpc|ga|nsga2> days=N`: evaluate a baseline on test days (`seed`..`seed+days-1`). Prints per-day metrics and mean ± std, and writes `results.csv` to `outputs/<date>/<time>/`. Hydra overrides work as usual (`network=net1`, `baseline.forecast=forecast`); `-m baseline=ga,nsga2` runs several and writes to `multirun/`.
+- `uv run scripts/benchmark.py [publish=docs/benchmark/results.md]`: the benchmark from issue #7 (`configs/benchmark.yaml`): all methods × networks × scenarios, then `results.csv`, `summary.csv`, `paired.csv`, `report.md` and `meta.json` in `outputs/benchmark/<name>/`. Run it from the repo root (relative paths). It resumes: finished jobs (`jobs/*.csv`) are skipped unless `overwrite=true`, so adding a method computes only that method. `name=smoke days_limit=1` is a quick check; `report_only=true` rebuilds the report; `timing.days=0` skips the timing pass. Do not run it while training: CPU contention distorts decision times.
 - There are no tests or linters. The user removed the test suite on purpose: do not add tests or placeholder modules unless asked. Verify changes with throwaway scripts outside the repo.
 
 ## Architecture
@@ -61,6 +65,7 @@ Metrics: energy cost, % gap to MILP, pressure violations (node-hours), tank and 
   - `epanet-plus` raises on EPANET warnings unless they are passed in `ignore_error_codes`.
   - `epanet-plus` never clears the last error code, so the env calls the private `ep._reset_error()` before each `runH`.
   - Use `initH(EN_INITFLOW)`. `EN_NOSAVE` keeps the previous flows as the solver's starting point, so runs with the same seed differ slightly.
+  - `getnodevalues_numpy` / `getlinkvalues_numpy` (epanet-plus 0.3.3) leak their result buffer on every call (≈ 8 B per element). In training and in MPC/GA, which simulate thousands of days, that grew to tens of GB and crashed runs. The env reads through the list versions (`_node_values`, `_link_values` in `pump_env.py`; results are bit-identical). Do not use the `_numpy` getters in loops.
 
 ### Environment `PumpSchedulingEnv`
 
@@ -80,7 +85,10 @@ The environment is in `src/pump_scheduling/env/`.
   - optionally samples random initial tank levels;
   - then runs `initH` and a probe `runH` at t=0 with the `.inp` pump statuses to build the first observation.
   - `options` can start the episode from a given state instead: `demand_scenario`, `tank_levels`, `start_time_s` (shifts patterns and tariff via `set_pattern_start_time`), `pump_on`, `pump_speed`, `final_level_target` (default: start levels). Planning baselines use this.
-- **State access for baselines**: `env.clone(**overrides)` builds an independent env with the same constructor args. Properties `time_s`, `step_index`, `tank_levels`, `pump_on`, `pump_speed`, `demand_scenario` and `final_level_target` expose the true state. Baselines read these, not the RL observation.
+  - Benchmark options: `episode_scale` (overrides the sampled global multiplier without changing the RNG order), `demand_forecast`, `events`.
+  - The daily demand forecast (`env.demand_forecast`) is drawn once per reset: global and per-node multipliers × (1 + N(0, `forecast_noise_std`)). The RL observation feature `demand_forecast` and MPC with `forecast: forecast` both use it, so they share the same demand information.
+- **Events** (`options["events"]`, hours from the episode's midnight, active from the step containing `start_h`): `pump_outage` masks the pump off (`env.pump_available`); `fire` adds a demand category with the constant pattern `__events` whose base demand is set so the flow is `flow_lps` regardless of multipliers; `leak` sets the `EN_EMITTER` coefficient. Read `EN_EMITTERFLOW` only at nodes with an active emitter: it returns garbage for emitter 0. The epanet-plus `getdemandindex` wrapper is broken; the env uses `getnumdemands` instead.
+- **State access for baselines**: `env.clone(**overrides)` builds an independent env with the same constructor args. Properties `time_s`, `step_index`, `tank_levels`, `pump_on`, `pump_speed`, `demand_scenario`, `demand_forecast`, `events`, `pump_available` and `final_level_target` expose the true state. Baselines read these, not the RL observation. `current_state(env, demand="perfect"|"forecast", events="hindsight"|"known")` packs them as reset `options`; `"known"` keeps only active events and assumes they last until the end of the horizon.
 - **Observation** (`Dict`): `nodes (N,8)`, `edges (E,9)`, `edge_index (2,E)` with edges in `.inp` link direction, and `globals (5)`.
   - Feature meanings are in `NODE_FEATURES`, `EDGE_FEATURES` and `GLOBAL_FEATURES`.
   - Normalizations are relative to each network (pressure / pressure_max, flow / mean total demand, tank capacity / daily demand, elevation above the lowest node), so the policy can transfer between networks.
@@ -91,6 +99,7 @@ The environment is in `src/pump_scheduling/env/`.
 - **Reward** = −(energy cost / `energy_ref` + weighted penalties). `energy_ref` = nominal power of all pumps × step × maximum tariff.
   - `info["cost"]` is the unweighted constraint violation, for PPO-Lagrangian.
   - `info` also carries the proposal's metrics and `epanet_warnings`. Warning code 1 = the solver did not converge, so that step is unreliable.
+  - Last step only: `final_volume_deficit_m3` and `refill_cost` = missing volume × nominal kWh/m³ of all pumps × cheapest tariff, which feeds the benchmark's adjusted cost.
 - **Configs**: `make_env(cfg.network, cfg.env)` builds the env from the Hydra groups `configs/network/*` and `configs/env/default.yaml`.
   - Pressure limits live in the network config, because they are network-specific. Net3 is 28–85 m with pumps on. Net1 is naturally 78–90 m and reaches 132 m when its tank is full, so its maximum is 120.
   - The tariff, demand noise and reward weights in `configs/env/default.yaml` are placeholders chosen without data. They do not come from the proposal.
@@ -103,23 +112,44 @@ The environment is in `src/pump_scheduling/env/`.
 
 `src/pump_scheduling/baselines/` holds level rules (`LevelRules`), 24 h MPC (`MPC`) and offline GA/NSGA-II (`OfflineGA`, pymoo). The hindsight MILP oracle from issue #2 is not implemented yet. The user-facing description is in `docs/baselines/`.
 
-- Interface: `reset(env)` after `env.reset`, at the start of a day (offline methods plan the whole day here), `act(env)` each step, `close()`. `run_day` in `common.py` runs one test day and collects the protocol metrics.
+- Interface: `reset(env)` after `env.reset`, at the start of a day (offline methods plan the whole day here), `act(env, obs)` each step (baselines ignore `obs`, RL policies use it), `close()`. `run_day` in `common.py` runs one test day and collects the protocol metrics.
 - `PlanningModel` is an `env.clone` with demand noise and random initial levels switched off. It simulates a plan from a state given as reset `options` (`current_state(env)`). With the true demand it reproduces the real trajectory to about 1e-4 kWh.
 - MPC and GA optimize the env reward. NSGA-II minimizes (energy cost, switches) with `info["cost"]` = 0 as a hard constraint, then picks the feasible schedule with the best reward. With objectives (energy, violations) it produced about 20 switches per day.
 - MPC penalizes the tank-level drop at midnight when midnight falls inside its horizon. Without this it defers refilling to the cheap hours after midnight, and the evaluated day ends with low tanks.
 - Level rules map each pump to a tank: `pump_tank` from the network config, else the nearest tank downstream of the pump (BFS over non-pump links).
 - On Net3, an MPC decision takes about 0.3–0.4 s and GA/NSGA-II planning about 10 s per day.
+- MPC `forecast: perfect | forecast`. Online methods see events only once they happen (`events="known"`); GA/NSGA-II plan in hindsight.
+
+### GNN policy and PPO
+
+The design rationale and literature are in `docs/research/gnn_rl.md`; the user-facing description and results are in `docs/models/gnn_ppo.md`.
+
+- `models/gnn.py`: `batch_graphs` merges observations into one disjoint graph (works for graphs of different sizes, no PyTorch Geometric). Each `.inp` link becomes two directed edges; the reverse one has its flow negated and an extra `reverse=1` feature.
+- `GNNActorCritic`: Graph Network blocks (edge → node → global updates, residual + LayerNorm). The global vector matters: on Net3 pumps are 6–25 hops from tanks (graph diameter 30). Actor = one MLP shared by all pumps on `[pump edge, its two nodes, global]` → Bernoulli logit. Critic = separate encoder (`share_encoder: false`) + MLP on global and pooled nodes. On/off actions only.
+- `rl/ppo.py`: CleanRL-style PPO (no SB3). GAE with `gamma=1` (a day is a finite episode), reward scaled by running return std, validation every `eval_every` iterations on seeds 500+ (training days start at 10 000, test days at 1000). `PolicyController` wraps a model in the baseline interface; `load_policy` builds it from a checkpoint.
+- Speed: on CPU an update takes about 1 s per 192-graph minibatch, about 34 ms on the RTX 4070 Ti. With `device: auto` training runs at about 590 env steps/s on the GPU (500k steps ≈ 14 min); five seeds in parallel on one GPU get about 165 steps/s each (≈ 50 min).
+- Benchmark results (`docs/benchmark/results.md`, 5 seeds, 90 days per network): on Net3 the adjusted cost (4283) matches hindsight GA and beats 24 h MPC with the same forecast on 91% of days, at 4 ms per decision versus 383 ms. But only 5% of days are violation-free: like GA, the policy ends the day with tanks about 21% lower (worst tank), because the final-level penalty is cheaper than the energy saved. Zero-shot on Net1 fails (+34% gap, worse than level rules). Seeds 0, 1 and 3 converge to a worse optimum than seeds 2 and 4.
+
+### Benchmark (issue #7)
+
+`src/pump_scheduling/benchmark/`; docs: `docs/benchmark/README.md` (metrics, hierarchy, protocol) and `docs/benchmark/results.md` (published report).
+
+- `scenarios.py`: test-day sets with disjoint seed ranges (normal 1000+, high/low demand, low tanks, pump outage, fire, leak from 2000 to 7000). Event details come from a separate RNG seeded with the day seed, so every method gets identical days.
+- `runner.py`: one job = method × checkpoint × network × scenario, run in a `ProcessPoolExecutor`; RL checkpoints run on CPU with 1 torch thread. `zero_shot` = checkpoint network ≠ test network (`checkpoint_info`). Timing is a separate sequential pass.
+- `report.py`: oracle per day = cheapest feasible `adjusted_cost` among `oracle: true` methods (GA, NSGA-II until the MILP exists); `gap_pct` against it. Seed-averaged day level, bootstrap 95% CIs over days, seed std, paired comparisons against `reference` (`mpc_forecast`, same information as RL).
+- `metrics.py`: the metric catalog in priority order (safety → cost → wear → deployment). There is deliberately no single weighted score.
+- `run_day` (baselines/common.py) also returns `feasible`, `adjusted_cost`, node- and tank-hours, `min_pressure_m`, `peak_power_kw`, `max_pump_switches`, `unmet_demand_frac` (volume-weighted) and decision-time p95/max.
 
 ### Configs (Hydra 1.3)
 
-- `configs/train.yaml` and `configs/evaluate.yaml` compose the groups network, env, model, algo, curriculum, safety and baseline. `configs/baseline/*` are `_target_` configs built with `hydra.utils.instantiate` in `scripts/evaluate.py`. Model, algo, curriculum and safety are still placeholders that contain only `name:`.
+- `configs/train.yaml` and `configs/evaluate.yaml` compose the groups network, env, model, algo, curriculum, safety and baseline. `configs/baseline/*` are `_target_` configs built with `hydra.utils.instantiate` in `scripts/evaluate.py`. `model/gnn` and `algo/ppo` are read by `scripts/train.py`. `model/mlp` (issue #1), curriculum and safety are still placeholders; training ignores safety.
 - A network config may define `pump_tank` (pump id → tank id); baseline configs read it with `${oc.select:network.pump_tank,null}`.
 - `version_base="1.3"` means Hydra does not change the working directory: relative paths, such as a `.inp` `source`, resolve from the directory the script is started in.
 
 ## Conventions
 
 - Talk to the user in Polish. Code comments, docstrings, config comments and GitHub issues are in Polish.
-- `docs/` holds Polish markdown docs for the team, one subfolder per area (so far `docs/baselines/`). When a feature changes, update its doc.
+- `docs/` holds Polish markdown docs for the team, one subfolder per area (`baselines/`, `benchmark/`, `models/`, `research/`). When a feature changes, update its doc.
 - Keep the src layout: new code goes into subpackages of `src/pump_scheduling/` (e.g. `models`, `baselines`, `generator`). `src/main.py` is a leftover from `uv init` and lies outside the package.
 - `.gitignore` anchors the venv patterns to the root (`/env/`). `configs/env/` and `src/pump_scheduling/env/` are code, and an unanchored `env/` once dropped them from a commit.
 - Development is on Windows, and the repo path contains a non-ASCII character (`wodociągownik`); some console output mangles it. Ripgrep-based search skips the gitignored `.venv`, so search installed packages from the shell instead.

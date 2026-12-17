@@ -37,7 +37,7 @@ więc wynik GA nigdy nie jest gorszy od reguł.
 RL i MPC: koszt energii plus ważone kary. Wynik zależy więc od wag kar w
 [`configs/env/default.yaml`](../../configs/env/default.yaml).
 Przy obecnych wagach GA kończy dobę ze zbiornikami średnio o około 11% zakresu niżej niż na starcie,
-bo kara za poziom końcowy jest mniejsza niż oszczędność energii (wyniki w [README](README.md#wyniki-przykładowe)).
+bo kara za poziom końcowy jest mniejsza niż oszczędność energii (wyniki w [README](README.md#wyniki)).
 
 ## NSGA-II: dwa kryteria i ograniczenie
 
@@ -53,7 +53,7 @@ wybieramy ten z najlepszą nagrodą środowiska (wspólna miara dla wszystkich m
 Jeśli żaden nie jest dopuszczalny, bierzemy harmonogram z najmniejszymi naruszeniami.
 
 Wcześniejsza wersja z kryteriami (koszt, naruszenia) wybierała harmonogramy z około 20 przełączeniami
-na dobę. Obecne sformułowanie na 9 z 10 dób testowych Net3 daje 0 naruszeń przy około 13 przełączeniach.
+na dobę. Obecne sformułowanie na 29 z 30 dób testowych Net3 daje 0 naruszeń przy około 13 przełączeniach.
 
 ## Parametry
 

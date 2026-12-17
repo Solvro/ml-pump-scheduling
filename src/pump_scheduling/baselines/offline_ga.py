@@ -115,7 +115,7 @@ class OfflineGA:
             best = np.atleast_2d(result.X)[0]
         self.schedule = np.round(best).astype(int).reshape(problem.shape)
 
-    def act(self, env: PumpSchedulingEnv) -> np.ndarray:
+    def act(self, env: PumpSchedulingEnv, obs: dict | None = None) -> np.ndarray:
         return self.levels[self.schedule[env.step_index]]
 
     def close(self) -> None:

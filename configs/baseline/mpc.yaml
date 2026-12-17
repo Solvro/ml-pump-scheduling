@@ -1,8 +1,6 @@
 # MPC z horyzontem 24 h na modelu EPANET (docs/baselines/mpc.md)
 _target_: pump_scheduling.baselines.MPC
 horizon_h: 24
-forecast: perfect          # perfect = zna rzeczywisty popyt; noisy = prognoza z szumem
-forecast_noise_std: 0.1    # szum prognozy dla forecast=noisy (jak w obserwacji RL)
+forecast: perfect          # perfect = zna rzeczywisty popyt; forecast = prognoza doby ze środowiska (jak RL)
 max_passes: 3              # maks. liczba przejść przeszukiwania lokalnego na decyzję
 speed_levels: null         # tylko dla env.action_type=speed, np. [0, 0.7, 0.85, 1.0]
-seed: 0
