@@ -4,3 +4,8 @@ horizon_h: 24
 forecast: perfect          # perfect = zna rzeczywisty popyt; forecast = prognoza doby ze środowiska (jak RL)
 max_passes: 3              # maks. liczba przejść przeszukiwania lokalnego na decyzję
 speed_levels: null         # tylko dla env.action_type=speed, np. [0, 0.7, 0.85, 1.0]
+objective: env             # env = nagroda środowiska; violations = ten sam cel co PPO (koszt + λ × naruszenia)
+violation_weight: 5.0      # violations: λ, koszt jednego naruszenia (PPO kończy trening z λ ok. 4–5)
+shaping: 10.0              # violations: waga ciągłej miary naruszeń
+final_margin: 0.02         # violations: zapas poziomu końcowego nad celem (ułamek zakresu)
+switch_weight: 0.05        # violations: kara za przełączenie na pompę

@@ -13,8 +13,14 @@ class MPC:
     """Model Predictive Control na modelu EPANET (opis: docs/baselines/mpc.md).
 
     Plan to tablica (kroki horyzontu × pompy) indeksów w ``action_levels``. Szukamy go przeszukiwaniem
-    lokalnym: zmieniamy po jednej decyzji (krok, pompa) i zostawiamy zmianę, jeśli nagroda na
+    lokalnym: zmieniamy po jednej decyzji (krok, pompa) i zostawiamy zmianę, jeśli ocena planu na
     modelu rośnie. Startujemy od planu z poprzedniego kroku przesuniętego o jeden krok.
+
+    ``objective``: ``"env"`` = nagroda środowiska; ``"violations"`` = ten sam cel co PPO
+    (``rl/ppo.py: Objective``): −(koszt energii + ``switch_weight`` × przełączenia na pompę
+    + ``violation_weight`` × (``count_weight`` × liczba naruszeń + ``shaping`` × ich ciągła miara)),
+    z naruszeniem poziomu końcowego liczonym względem celu + ``final_margin``. Liczba naruszeń jest
+    schodkowa i przeszukiwanie lokalne na niej utyka; ``count_weight: 0`` zostawia samą ciągłą miarę.
     """
 
     def __init__(
@@ -23,13 +29,24 @@ class MPC:
         forecast: str = "perfect",
         max_passes: int = 3,
         speed_levels: list[float] | None = None,
+        objective: str = "env",
+        violation_weight: float = 5.0,
+        count_weight: float = 1.0,
+        shaping: float = 10.0,
+        final_margin: float = 0.02,
+        switch_weight: float = 0.05,
     ):
         if forecast not in ("perfect", "forecast"):
             raise ValueError("forecast musi być 'perfect' (rzeczywisty popyt) albo 'forecast' (prognoza doby ze środowiska)")
+        if objective not in ("env", "violations"):
+            raise ValueError("objective: env | violations")
         self.horizon_h = horizon_h
         self.forecast = forecast
         self.max_passes = max_passes
         self.speed_levels = speed_levels
+        self.objective = objective
+        self.violation_weight, self.count_weight, self.shaping = float(violation_weight), float(count_weight), float(shaping)
+        self.final_margin, self.switch_weight = float(final_margin), float(switch_weight)
         self._model: PlanningModel | None = None
 
     def reset(self, env: PumpSchedulingEnv) -> None:
@@ -60,8 +77,12 @@ class MPC:
             self._model = None
 
     def _score(self, plan: np.ndarray, start: dict) -> float:
-        res = self._model.evaluate(self.levels[plan], start, check_after=self._check_after)
-        return res["reward"] - self._final_weight * res["check_deficit"]
+        res = self._model.evaluate(self.levels[plan], start, check_after=self._check_after, final_margin=self.final_margin)
+        if self.objective == "env":
+            return res["reward"] - self._final_weight * res["check_deficit"]
+        energy = res["energy_cost_norm"] + self.switch_weight * res["switches"] / plan.shape[1]
+        violations = self.count_weight * res["violations"] + self.shaping * res["violation_shaped"]
+        return -(energy + self.violation_weight * violations)
 
     def _local_search(self, plan: np.ndarray, best: float, start: dict) -> np.ndarray:
         plan = plan.copy()

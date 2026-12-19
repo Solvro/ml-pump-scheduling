@@ -100,7 +100,41 @@ Ogólne prace, z których korzysta architektura:
   implementacji w stylu CleanRL (Huang i in., ICLR Blog Track 2022,
   [link](https://iclr-blog-track.github.io/2022/03/25/ppo-implementation-details/)).
 
-## 5. Decyzje dla naszego modelu
+## 5. Ograniczenia w RL i strojenie PPO
+
+Przegląd do strojenia modelu na jednej sieci (grudzień 2026).
+
+**Ograniczenia: kara czy Lagrange.**
+- Prace o RL do pomp przeważnie wliczają ograniczenia jako kary w nagrodzie. W jednej z nich
+  ([Complex & Intelligent Systems, 2026](https://link.springer.com/article/10.1007/s40747-026-02244-0))
+  usunięcie kary za bezpieczeństwo podniosło odsetek naruszeń z 15% do 68%. Kara działa, ale jej
+  waga ustala kompromis między kosztem a bezpieczeństwem i trzeba ją dobrać ręcznie.
+- Ograniczenia można też zapisać jako CMDP: minimalizujemy koszt przy średniej liczbie naruszeń
+  nie większej niż budżet. PPO-Lagrangian (Ray, Achiam, Amodei 2019,
+  [Safety Gym](https://cdn.openai.com/safexp-short.pdf)) dodaje do nagrody λ × koszt naruszeń
+  i podnosi λ, dopóki naruszeń jest więcej niż budżet.
+- **PID Lagrangian** (Stooke, Achiam, Abbeel, ICML 2020,
+  [arXiv 2007.03964](https://arxiv.org/abs/2007.03964),
+  [PMLR](https://proceedings.mlr.press/v119/stooke20a.html)). Zwykła aktualizacja λ to regulator
+  całkujący: λ oscyluje, a polityka na przemian łamie ograniczenia i przesadnie ich unika.
+  Człon proporcjonalny i różniczkowy tłumią te oscylacje. Autorzy pokazują też, że metoda nie
+  zależy od skali nagrody i kosztu.
+
+**Strojenie PPO.** Andrychowicz i in. (ICLR 2021, *What Matters in On-Policy Reinforcement Learning?*,
+[arXiv 2006.05990](https://arxiv.org/abs/2006.05990)) przetestowali ok. 250 tys. konfiguracji PPO.
+Zalecają osobne sieci aktora i krytyka, `lr` ok. 3e-4, GAE λ ok. 0,9 i obcięcie ok. 0,25.
+Najwięcej zależy od normalizacji obserwacji i inicjalizacji ostatniej warstwy polityki
+(rozkład bliski jednostajnego). Nasza pętla ma te elementy od początku.
+
+**Agregacja w GNN.** PNA (Corso i in., NeurIPS 2020, [arXiv 2004.05718](https://arxiv.org/abs/2004.05718))
+łączy kilka agregatorów (średnia, maksimum, minimum, odchylenie). Sama średnia nie odróżnia
+niektórych sąsiedztw. U nas jest to opcja `aggregation: mean_max`.
+
+**Randomizacja domeny.** Polityka trenowana na zróżnicowanych warunkach lepiej znosi warunki
+testowe (Tobin i in. 2017, [arXiv 1703.06907](https://arxiv.org/abs/1703.06907)). Dlatego doby
+treningowe losujemy z tych samych typów co doby testowe benchmarku, z innymi seedami.
+
+## 6. Decyzje dla naszego modelu
 
 | decyzja | skąd |
 |---------|------|
@@ -112,3 +146,5 @@ Ogólne prace, z których korzysta architektura:
 | PPO z premią za entropię we własnej pętli | NerveNet, Pei i in., E-PPO; SB3 nie obsługuje grafów o różnych rozmiarach (#4) |
 | ablacja MLP vs GNN na tej samej sieci | praca o ewakuacji: zysk z GNN trzeba zmierzyć (#1) |
 | test zero-shot na odłożonych sieciach | sieci energetyczne: przeniesienie między systemami bywa słabe (#4, #7) |
+| cel uczenia: koszt energii + λ × liczba naruszeń, λ z regulatora PID | kara działa, ale jej waga to ręczny kompromis; PID Lagrangian stabilizuje λ (Stooke i in.); u nas stała kara oscylowała ([strojenie](../models/gnn_ppo.md#strojenie)) |
+| doby treningowe ze wszystkich typów dób benchmarku, losowe poziomy startowe | randomizacja domeny; polityka musi znać cel poziomu końcowego i awarie z obserwacji |

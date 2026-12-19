@@ -86,3 +86,42 @@ def scenario_days(name: str, spec: Mapping[str, Any], env: PumpSchedulingEnv, li
             options["events"] = events
         days.append(Day(name, index, seed, options))
     return days
+
+
+# Seedy dób: testowe 1000–7999 (configs/scenarios/benchmark.yaml), walidacyjne = testowe + VALIDATION_OFFSET,
+# treningowe losowane od TRAIN_SEED_MIN. Zakresy się nie pokrywają.
+VALIDATION_OFFSET = 50_000
+TRAIN_SEED_MIN = 1_000_000
+
+
+def validation_days(scenarios: Mapping[str, Mapping[str, Any]], per_scenario: Mapping[str, int], env: PumpSchedulingEnv) -> list[Day]:
+    """Doby walidacyjne (do strojenia i wyboru checkpointu): te same scenariusze co test, inne seedy."""
+    days = []
+    for name, n_days in per_scenario.items():
+        spec = {**scenarios[name], "seed": int(scenarios[name]["seed"]) + VALIDATION_OFFSET, "days": int(n_days)}
+        days += scenario_days(name, spec, env)
+    return days
+
+
+def sample_training_day(
+    scenarios: Mapping[str, Mapping[str, Any]],
+    mix: Mapping[str, float],
+    env: PumpSchedulingEnv,
+    rng: np.random.Generator,
+    random_tanks: float = 0.0,
+    tank_range: tuple[float, float] = (0.1, 0.9),
+) -> Day:
+    """Losowa doba treningowa: typ doby wg udziałów ``mix``, szczegóły jak w scenariuszach benchmarku.
+
+    ``random_tanks``: prawdopodobieństwo losowych poziomów startowych zbiorników z ``tank_range``
+    (gdy scenariusz sam ich nie ustawia), żeby polityka uczyła się celu poziomu końcowego z obserwacji.
+    """
+    names = list(mix)
+    weights = np.asarray([float(mix[n]) for n in names])
+    name = names[int(rng.choice(len(names), p=weights / weights.sum()))]
+    seed = int(rng.integers(TRAIN_SEED_MIN, 2**31 - 1))
+    day = scenario_days(name, {**scenarios[name], "seed": seed, "days": 1}, env)[0]
+    options = dict(day.options)
+    if "tank_levels" not in options and rng.random() < random_tanks:
+        options["tank_levels"] = [float(v) for v in rng.uniform(*tank_range, len(env.tank_ids))]
+    return Day(name, 0, seed, options)

@@ -3,3 +3,4 @@ name: gnn
 hidden: 64            # rozmiar wektorów węzłów, krawędzi i globalnego
 layers: 4             # liczba bloków Graph Network
 share_encoder: false  # false = osobne enkodery aktora i krytyka
+aggregation: mean     # mean | mean_max: jak węzeł zbiera krawędzie wchodzące

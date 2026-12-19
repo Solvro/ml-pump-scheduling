@@ -47,6 +47,30 @@ zbiorników o północy z wagą `final_level` środowiska. Bez tego MPC w środk
 po północy (22–6) i odkłada napełnianie zbiorników na następną dobę. Ewaluacja sprawdza poziomy
 o północy, więc taka doba kończyłaby się z pustymi zbiornikami.
 
+### Cel jak w RL (`objective: violations`)
+
+Opcja do uczciwego porównania z polityką GNN + PPO: MPC ocenia plan tym samym celem, na którym uczy
+się PPO ([`docs/models/gnn_ppo.md`](../models/gnn_ppo.md#sygnał-uczenia)):
+
+```
+ocena = −( koszt energii + 0,05 × przełączenia / liczba pomp + λ × (count_weight × n + 10 × c) )
+```
+
+`n` to liczba naruszeń (krok z ciśnieniem poza zakresem, krok z pustym lub pełnym zbiornikiem,
+poziom poniżej celu + 2% o północy i na końcu horyzontu), a `c` to ich ciągła miara. Obie liczy
+ta sama funkcja co w treningu RL (`step_violations`, `final_level_violation` w `common.py`).
+Domyślnie λ = 5, czyli mniej więcej tyle, ile osiąga regulator PID na końcu treningu PPO.
+
+Wynik: MPC z tym celem nie staje się bezpieczniejsze. Na 8 zwykłych dobach walidacyjnych żaden
+wariant (λ = 2, 5, 10 i 20, z licznikiem naruszeń i bez niego, 3 albo 8 przejść przeszukiwania)
+nie przeszedł doby bez naruszeń, a spadek poziomu na koniec doby wzrósł z ok. 15% do ok. 20%
+zakresu. Przyczyna leży w optymalizatorze. Przy wysokich zbiornikach dwie pompy naraz
+podnoszą ciśnienie powyżej 80 m, więc napełnienie zbiorników bez naruszeń wymaga planu, w którym
+pompa 335 włącza się i wyłącza co godzinę. Przeszukiwanie lokalne, które zmienia jedną decyzję
+naraz, takiego planu nie znajduje i odpuszcza poziom końcowy. Polityka PPO uczy się go, bo
+stochastyczna polityka wygładza schodkową liczbę naruszeń. Wyniki na dobach testowych są
+w [benchmarku](../benchmark/results.md) (wiersz „MPC 24 h, prognoza, cel jak RL”).
+
 ## Jak szuka planu
 
 Przeszukiwanie lokalne (coordinate descent):
@@ -83,6 +107,12 @@ na bieżący krok, MPC na cały horyzont. Dlatego benchmark porównuje RL parami
 | `forecast` | `perfect` | `perfect` (rzeczywisty popyt) albo `forecast` (prognoza doby ze środowiska) |
 | `max_passes` | 3 | maks. liczba przejść przeszukiwania lokalnego na decyzję |
 | `speed_levels` | `null` | poziomy prędkości dla `action_type=speed`, np. `[0, 0.7, 0.85, 1.0]` |
+| `objective` | `env` | `env` (nagroda środowiska) albo `violations` (cel jak w RL) |
+| `violation_weight` | 5 | `violations`: λ, koszt jednego naruszenia |
+| `count_weight` | 1 | `violations`: waga liczby naruszeń; 0 = tylko ciągła miara |
+| `shaping` | 10 | `violations`: waga ciągłej miary naruszeń |
+| `final_margin` | 0,02 | `violations`: zapas poziomu końcowego nad celem |
+| `switch_weight` | 0,05 | `violations`: kara za przełączenie na pompę |
 
 Błąd prognozy ustawia się w środowisku: `env.demand.forecast_noise_std` (domyślnie 0,1).
 

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 
 from pump_scheduling.env import EDGE_FEATURES
@@ -42,6 +43,10 @@ class GraphBatch:
     pump_edges: Tensor  # indeksy krawędzi pomp (w kierunku z .inp), w kolejności env.pump_ids
     pump_graph: Tensor  # numer grafu każdej pompy
     num_graphs: int
+    # Odwrotności liczności do średnich (liczone raz na wsad, nie w każdej warstwie).
+    inv_in_degree: Tensor  # 1 / liczba krawędzi wchodzących do węzła
+    inv_graph_nodes: Tensor  # 1 / liczba węzłów grafu
+    inv_graph_edges: Tensor  # 1 / liczba krawędzi grafu
 
     @property
     def num_nodes(self) -> int:
@@ -73,23 +78,30 @@ def batch_graphs(observations: Sequence[Mapping[str, np.ndarray]], device: str |
     def tensor(array: np.ndarray, dtype: torch.dtype) -> Tensor:
         return torch.as_tensor(array, dtype=dtype, device=device)
 
+    def inverse_count(index: np.ndarray, size: int) -> np.ndarray:
+        return 1.0 / np.maximum(np.bincount(index, minlength=size), 1)
+
+    edge_index = np.concatenate(index, axis=1)
+    node_graph, edge_graph = np.concatenate(node_graph), np.concatenate(edge_graph)
     return GraphBatch(
         nodes=tensor(np.concatenate(nodes), torch.float32),
         edges=tensor(np.concatenate(edges), torch.float32),
-        edge_index=tensor(np.concatenate(index, axis=1), torch.long),
+        edge_index=tensor(edge_index, torch.long),
         globals=tensor(np.stack([obs["globals"] for obs in observations]), torch.float32),
-        node_graph=tensor(np.concatenate(node_graph), torch.long),
-        edge_graph=tensor(np.concatenate(edge_graph), torch.long),
+        node_graph=tensor(node_graph, torch.long),
+        edge_graph=tensor(edge_graph, torch.long),
         pump_edges=tensor(np.concatenate(pump_edges), torch.long),
         pump_graph=tensor(np.concatenate(pump_graph), torch.long),
         num_graphs=len(observations),
+        inv_in_degree=tensor(inverse_count(edge_index[1], node_offset), torch.float32)[:, None],
+        inv_graph_nodes=tensor(inverse_count(node_graph, len(observations)), torch.float32)[:, None],
+        inv_graph_edges=tensor(inverse_count(edge_graph, len(observations)), torch.float32)[:, None],
     )
 
 
-def scatter_mean(src: Tensor, index: Tensor, size: int) -> Tensor:
-    out = src.new_zeros(size, src.shape[1]).index_add_(0, index, src)
-    count = src.new_zeros(size).index_add_(0, index, src.new_ones(index.shape[0])).clamp_(min=1.0)
-    return out / count[:, None]
+def scatter_mean(src: Tensor, index: Tensor, inv_count: Tensor) -> Tensor:
+    """Średnia ``src`` w grupach ``index``; ``inv_count`` = 1 / liczność grupy, kształt (grupy, 1)."""
+    return src.new_zeros(inv_count.shape[0], src.shape[1]).index_add_(0, index, src) * inv_count
 
 
 def scatter_max(src: Tensor, index: Tensor, size: int) -> Tensor:
@@ -103,12 +115,20 @@ def mlp(n_in: int, hidden: int, n_out: int) -> nn.Sequential:
 
 
 class GNBlock(nn.Module):
-    """Blok Graph Network z resztą i LayerNorm: krawędzie → węzły → wektor globalny."""
+    """Blok Graph Network z resztą i LayerNorm: krawędzie → węzły → wektor globalny.
 
-    def __init__(self, hidden: int):
+    ``aggregation``: jak węzeł zbiera krawędzie wchodzące: ``"mean"`` albo ``"mean_max"`` (średnia
+    i maksimum, kilka agregatorów jak w PNA, Corso i in. 2020).
+    """
+
+    def __init__(self, hidden: int, aggregation: str = "mean"):
         super().__init__()
+        if aggregation not in ("mean", "mean_max"):
+            raise ValueError("aggregation: mean | mean_max")
+        self.aggregation = aggregation
+        n_agg = 2 if aggregation == "mean_max" else 1
         self.edge_mlp = mlp(4 * hidden, hidden, hidden)  # krawędź, nadawca, odbiorca, globalny
-        self.node_mlp = mlp(3 * hidden, hidden, hidden)  # węzeł, średnia z krawędzi wchodzących, globalny
+        self.node_mlp = mlp((2 + n_agg) * hidden, hidden, hidden)  # węzeł, agregaty krawędzi wchodzących, globalny
         self.global_mlp = mlp(4 * hidden, hidden, hidden)  # globalny, średnia i maks. węzłów, średnia krawędzi
         self.edge_norm = nn.LayerNorm(hidden)
         self.node_norm = nn.LayerNorm(hidden)
@@ -116,25 +136,43 @@ class GNBlock(nn.Module):
 
     def forward(self, x: Tensor, e: Tensor, g: Tensor, b: GraphBatch) -> tuple[Tensor, Tensor, Tensor]:
         src, dst = b.edge_index
-        e = self.edge_norm(e + self.edge_mlp(torch.cat([e, x[src], x[dst], g[b.edge_graph]], dim=-1)))
-        incoming = scatter_mean(e, dst, b.num_nodes)
-        x = self.node_norm(x + self.node_mlp(torch.cat([x, incoming, g[b.node_graph]], dim=-1)))
+        h = x.shape[1]
+        # Pierwsza warstwa MLP krawędzi na [e, x_nadawcy, x_odbiorcy, g] liczona jako suma rzutów:
+        # węzły i wektor globalny rzutujemy przed rozesłaniem na krawędzie. Wynik jak przy sklejeniu
+        # wektorów, ale bez tensora 4 × hidden na każdą krawędź (mniej pamięci i szybciej na GPU).
+        lin, act, out = self.edge_mlp
+        w = lin.weight
+        pre = (
+            F.linear(e, w[:, :h], lin.bias)
+            + F.linear(x, w[:, h : 2 * h]).index_select(0, src)
+            + F.linear(x, w[:, 2 * h : 3 * h]).index_select(0, dst)
+            + F.linear(g, w[:, 3 * h :]).index_select(0, b.edge_graph)
+        )
+        e = self.edge_norm(e + out(act(pre)))
+        incoming = [scatter_mean(e, dst, b.inv_in_degree)]
+        if self.aggregation == "mean_max":
+            incoming.append(scatter_max(e, dst, b.num_nodes))
+        lin, act, out = self.node_mlp
+        k = (1 + len(incoming)) * h
+        pre = F.linear(torch.cat([x, *incoming], dim=-1), lin.weight[:, :k], lin.bias)
+        pre = pre + F.linear(g, lin.weight[:, k:]).index_select(0, b.node_graph)
+        x = self.node_norm(x + out(act(pre)))
         pooled = [
-            scatter_mean(x, b.node_graph, b.num_graphs),
+            scatter_mean(x, b.node_graph, b.inv_graph_nodes),
             scatter_max(x, b.node_graph, b.num_graphs),
-            scatter_mean(e, b.edge_graph, b.num_graphs),
+            scatter_mean(e, b.edge_graph, b.inv_graph_edges),
         ]
         g = self.global_norm(g + self.global_mlp(torch.cat([g, *pooled], dim=-1)))
         return x, e, g
 
 
 class GraphEncoder(nn.Module):
-    def __init__(self, node_dim: int, edge_dim: int, global_dim: int, hidden: int, layers: int):
+    def __init__(self, node_dim: int, edge_dim: int, global_dim: int, hidden: int, layers: int, aggregation: str = "mean"):
         super().__init__()
         self.node_in = nn.Sequential(mlp(node_dim, hidden, hidden), nn.LayerNorm(hidden))
         self.edge_in = nn.Sequential(mlp(edge_dim + 1, hidden, hidden), nn.LayerNorm(hidden))  # +1: reverse
         self.global_in = nn.Sequential(mlp(global_dim, hidden, hidden), nn.LayerNorm(hidden))
-        self.blocks = nn.ModuleList(GNBlock(hidden) for _ in range(layers))
+        self.blocks = nn.ModuleList(GNBlock(hidden, aggregation) for _ in range(layers))
 
     def forward(self, b: GraphBatch) -> tuple[Tensor, Tensor, Tensor]:
         x, e, g = self.node_in(b.nodes), self.edge_in(b.edges), self.global_in(b.globals)
@@ -158,15 +196,18 @@ class GNNActorCritic(nn.Module):
         hidden: int = 64,
         layers: int = 4,
         share_encoder: bool = False,
+        aggregation: str = "mean",
     ):
         super().__init__()
         self.config = dict(
             node_dim=node_dim, edge_dim=edge_dim, global_dim=global_dim,
-            hidden=hidden, layers=layers, share_encoder=share_encoder,
+            hidden=hidden, layers=layers, share_encoder=share_encoder, aggregation=aggregation,
         )  # fmt: skip
-        self.actor_encoder = GraphEncoder(node_dim, edge_dim, global_dim, hidden, layers)
+        self.actor_encoder = GraphEncoder(node_dim, edge_dim, global_dim, hidden, layers, aggregation)
         self.critic_encoder = (
-            self.actor_encoder if share_encoder else GraphEncoder(node_dim, edge_dim, global_dim, hidden, layers)
+            self.actor_encoder
+            if share_encoder
+            else GraphEncoder(node_dim, edge_dim, global_dim, hidden, layers, aggregation)
         )
         self.pump_head = mlp(4 * hidden, hidden, 1)  # krawędź pompy, jej dwa węzły, globalny
         self.value_head = mlp(3 * hidden, hidden, 1)  # globalny, średnia i maks. węzłów
@@ -185,19 +226,19 @@ class GNNActorCritic(nn.Module):
 
     def value(self, b: GraphBatch) -> Tensor:
         x, _, g = self.critic_encoder(b)
-        pooled = [scatter_mean(x, b.node_graph, b.num_graphs), scatter_max(x, b.node_graph, b.num_graphs)]
+        pooled = [scatter_mean(x, b.node_graph, b.inv_graph_nodes), scatter_max(x, b.node_graph, b.num_graphs)]
         return self.value_head(torch.cat([g, *pooled], dim=-1)).squeeze(-1)
 
     def act(self, b: GraphBatch, deterministic: bool = False) -> tuple[Tensor, Tensor, Tensor]:
         """Zwraca akcje pomp (0/1, płasko po wszystkich grafach), log-prawdop. i wartość na graf."""
-        dist = torch.distributions.Bernoulli(logits=self.logits(b))
+        dist = torch.distributions.Bernoulli(logits=self.logits(b), validate_args=False)  # walidacja synchronizuje GPU
         actions = (dist.probs > 0.5).float() if deterministic else dist.sample()
         logprob = self._per_graph(dist.log_prob(actions), b)
         return actions, logprob, self.value(b)
 
     def evaluate(self, b: GraphBatch, actions: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         """Log-prawdop. i entropia rozkładu łącznego na graf (suma po pompach) oraz wartość."""
-        dist = torch.distributions.Bernoulli(logits=self.logits(b))
+        dist = torch.distributions.Bernoulli(logits=self.logits(b), validate_args=False)
         return self._per_graph(dist.log_prob(actions), b), self._per_graph(dist.entropy(), b), self.value(b)
 
     @staticmethod

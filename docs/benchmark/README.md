@@ -115,9 +115,12 @@ wtedy dodać go do `methods` z `oracle: true`, bez zmian w kodzie raportu.
 
 ## Scenariusze testowe
 
-Każdy scenariusz ma własny, rozłączny zakres seedów. Seedy dób testowych nie pokrywają się z dobami
-treningu (od 10 000) ani walidacji w trakcie treningu (od 500). Szczegóły zdarzeń (węzeł, pompa,
-godzina) losuje się osobnym generatorem z seeda doby, więc każda metoda dostaje identyczne doby.
+Scenariusze są zdefiniowane w [`configs/scenarios/benchmark.yaml`](../../configs/scenarios/benchmark.yaml).
+Ten sam plik czyta trening RL: doby treningowe i walidacyjne są tych samych typów, ale z innymi seedami.
+Każdy scenariusz ma własny, rozłączny zakres seedów. Doby walidacyjne (strojenie, wybór `best.pt`)
+mają seedy testowe + 50 000, a treningowe są losowane od 1 000 000 w górę, więc żadna doba testowa
+nie trafia do treningu ani do strojenia. Szczegóły zdarzeń (węzeł, pompa, godzina) losuje się
+osobnym generatorem z seeda doby, więc każda metoda dostaje identyczne doby.
 
 | scenariusz | dób | seedy | co się dzieje |
 |---|---|---|---|
@@ -153,16 +156,22 @@ o tej samej klasie co RL.
 | klasa | popyt | zdarzenia | metody |
 |---|---|---|---|
 | bieżący stan | tylko stan sieci | widzi skutki | reguły poziomowe |
-| prognoza doby | prognoza doby losowana raz na dobę (błąd mnożnika sieci i węzłów σ = 0,1) | od chwili wystąpienia, bez wiedzy o końcu | MPC (`forecast: forecast`), polityka RL (prognoza na bieżący krok w obserwacji) |
+| prognoza doby | prognoza doby losowana raz na dobę (błąd mnożnika sieci i węzłów σ = 0,1) | od chwili wystąpienia, bez wiedzy o końcu | MPC (`forecast: forecast`), polityka RL |
 | idealny popyt | rzeczywisty popyt doby | od chwili wystąpienia | MPC (`forecast: perfect`) |
 | pełna wiedza | rzeczywisty popyt | wszystkie zdarzenia z góry | GA, NSGA-II (wyrocznia) |
 
 RL i MPC z prognozą korzystają z tej samej prognozy (`env.demand_forecast`), więc różnią się
-sposobem decydowania, a nie jakością informacji. RL widzi w obserwacji prognozę tylko na bieżący krok,
-ale w obrębie sieci to ta sama informacja co prognoza na 24 h: prognoza to stały dobowy wzorzec
-z pliku `.inp` razy mnożniki doby, więc godzina i wartość prognozy na bieżący krok wyznaczają prognozę
-całej doby. Polityka musi jednak wzorzec doby wyuczyć, a MPC dostaje go wprost. MPC planuje z aktywnym zdarzeniem przy założeniu,
-że potrwa ono do końca horyzontu (nie wie, kiedy awarię usuną).
+sposobem decydowania, a nie jakością informacji. Obserwacja RL zawiera prognozę na bieżący krok
+w każdym węźle, prognozowany mnożnik popytu doby (`forecast_scale`) i prognozowany popyt do końca
+doby (`forecast_rest`). Prognoza to stały dobowy wzorzec z pliku `.inp` razy mnożniki doby, więc to ta
+sama informacja co prognoza na 24 h, tylko w skrócie; przebieg wzorca w ciągu doby polityka musi
+wyuczyć, a MPC dostaje go wprost.
+
+Zdarzenia obie metody widzą od chwili wystąpienia: MPC przez `current_state(env, events="known")`
+(zakłada, że zdarzenie potrwa do końca horyzontu, bo nie wie, kiedy awarię usuną), RL przez cechy
+obserwacji: dostępność pompy w bieżącym kroku (`available`) oraz dodatkowy pobór aktywnego pożaru
+lub wycieku w węźle (`event_demand`). Obie znają też poziom docelowy zbiorników na koniec doby
+(`final_level_target`; w obserwacji RL cecha `tank_target`).
 
 **Metoda odniesienia** dla porównań parami to `mpc_forecast`: najsilniejsza metoda online o tej
 samej informacji co RL. Zmienia się ją kluczem `reference` w configu.
@@ -173,7 +182,7 @@ Podział sieci jest zapisany w `configs/benchmark.yaml`:
 
 | rola | sieci | gdzie |
 |---|---|---|
-| trening i walidacja (strojenie, wybór `best.pt` na dobach 500+) | Net3 | `network` w `configs/train.yaml` |
+| trening i walidacja (strojenie, wybór `best.pt` na dobach walidacyjnych) | Net3 | `network` w `configs/train.yaml` |
 | test | Net3, Net1 | `networks` |
 | tylko test zero-shot | Net1 | `holdout_networks` |
 
@@ -281,9 +290,10 @@ ani `env.events`). Pole `info` ma to opisywać uczciwie.
 ## Ograniczenia
 
 - **Brak wyroczni MILP** (issue #2): luka jest liczona do GA/NSGA-II, więc jest szacunkiem z dołu.
-- **Polityka RL nie dostaje jawnej informacji o zdarzeniach.** Awarię pompy widzi tylko jako
-  pompę z zerowym statusem mimo polecenia włączenia, a pożar i wyciek tylko po ciśnieniach
-  i przepływach. Nie trenowała też na takich dobach: scenariusze awarii testują uogólnienie.
+- **Polityka RL trenuje na dobach tych samych typów co test** (inne seedy, inne węzły i godziny
+  zdarzeń). Scenariusze awarii sprawdzają więc uogólnienie na nowe doby, a nie na nowe rodzaje
+  zdarzeń. Odporność na zdarzenia spoza katalogu wymaga osobnego scenariusza, którego nie ma
+  w treningu.
 - Zdarzenia zaczynają się na granicy godziny, a model wycieku (emiter) i pożaru (stały pobór) jest
   uproszczony.
 - Taryfa i wagi kar są robocze. Koszt jest w jednostkach umownych, a ranking metod może zależeć od

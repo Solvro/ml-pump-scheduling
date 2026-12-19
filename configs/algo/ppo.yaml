@@ -1,8 +1,8 @@
-# PPO w stylu CleanRL (docs/models/gnn_ppo.md)
+# PPO w stylu CleanRL (docs/models/gnn_ppo.md; wybór wartości: sekcja „Strojenie”)
 name: ppo
-total_steps: 500000     # kroki środowiska łącznie (1 krok = 1 h, doba = 24 kroki)
-n_envs: 16              # równoległe środowiska (każde z innym scenariuszem popytu)
-n_steps: 48             # kroki na środowisko w jednej iteracji (2 doby)
+total_steps: 500000     # kroki środowiska łącznie (1 krok = 1 h, doba = 24 kroki); wynik walidacji stoi od ok. 250 tys.
+n_envs: 64              # równoległe środowiska, każde z inną losową dobą
+n_steps: 24             # kroki na środowisko w jednej iteracji (1 doba)
 epochs: 4               # przejścia po zebranych danych w iteracji
 minibatches: 4
 lr: 3.0e-4
@@ -11,9 +11,46 @@ gamma: 1.0              # epizod to skończona doba: liczymy pełny koszt doby b
 gae_lambda: 0.95
 clip: 0.2
 ent_coef: 0.01
+ent_coef_end: 0.01      # liniowa zmiana współczynnika entropii do tej wartości na końcu treningu
 vf_coef: 0.5
 max_grad_norm: 0.5
 normalize_reward: true  # skalowanie nagrody przez odchylenie zwrotu (jak VecNormalize)
-eval_every: 10          # co tyle iteracji walidacja deterministycznej polityki
-eval_days: 10           # doby walidacyjne: seedy eval_seed..eval_seed+eval_days-1
-eval_seed: 500          # inne niż doby testowe w configs/evaluate.yaml (od 1000)
+
+# Sygnał uczenia (rl/ppo.py: Objective)
+objective:
+  type: lagrangian      # env = nagroda środowiska | penalty = stałe λ | lagrangian = λ z regulatora PID
+  switch_weight: 0.05   # kara za przełączenie na pompę (jak w nagrodzie środowiska)
+  shaping: 10.0         # waga ciągłej miary naruszeń względem ich liczby
+  final_margin: 0.02    # naruszenie, gdy zbiornik kończy dobę poniżej poziomu docelowego + margines (ułamek zakresu)
+  lambda_init: 1.0      # λ: koszt jednego naruszenia w jednostkach energii (koszt kroku wszystkich pomp przy max. cenie = 1)
+  budget: 0.5           # lagrangian: docelowa średnia liczba naruszeń na dobę
+  kp: 0.05              # lagrangian: wzmocnienia regulatora PID (Stooke i in. 2020)
+  ki: 0.01
+  kd: 0.0
+  lambda_max: 100.0
+
+# Doby treningowe: typy z configs/scenarios (seedy rozłączne z walidacją i testem)
+train_mix:              # udział typów dób
+  normal: 3
+  high_demand: 1
+  low_demand: 1
+  low_tanks: 1
+  pump_outage: 1
+  fire: 1
+  leak: 1
+random_tanks: 0.3       # prawdopodobieństwo losowych poziomów startowych zbiorników (gdy typ doby ich nie ustawia)
+tank_range: [0.1, 0.9]
+
+# Walidacja i wybór best.pt
+eval_every: 5           # co tyle iteracji walidacja deterministycznej polityki
+val:
+  envs: 96              # środowiska walidacji liczone wsadowo (wszystkie doby w jednej partii)
+  per_scenario:         # doby walidacyjne na scenariusz (seedy = testowe + 50 000), proporcje jak w benchmarku
+    normal: 30
+    high_demand: 10
+    low_demand: 10
+    low_tanks: 10
+    pump_outage: 10
+    fire: 10
+    leak: 10
+select_cost_weight: 2.0 # wynik = odsetek dób bez naruszeń − waga × koszt skoryg. / koszt doby wszystkich pomp przy max. cenie

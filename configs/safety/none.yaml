@@ -1,0 +1,3 @@
+# Bez filtra bezpieczeństwa: akcje polityki trafiają do symulatora bez zmian.
+# Filtr z propozycji (maskowanie akcji + przejście na reguły poziomowe) nie jest jeszcze zaimplementowany.
+name: none

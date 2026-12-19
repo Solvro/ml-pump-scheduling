@@ -7,8 +7,9 @@ defaults:
   - env: default
   - model: gnn
   - algo: ppo
+  - scenarios: benchmark   # typy dób do randomizacji treningu i walidacji (seedy inne niż testowe)
   - curriculum: none
-  - safety: default
+  - safety: none
   - _self_
   - experiment: null   # gotowe zestawy ustawień z configs/experiment/
 

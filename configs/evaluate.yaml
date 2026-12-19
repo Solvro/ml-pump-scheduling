@@ -5,7 +5,7 @@
 defaults:
   - network: net3
   - env: default
-  - safety: default
+  - safety: none
   - baseline: rules
   - _self_
 

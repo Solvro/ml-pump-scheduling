@@ -2,12 +2,21 @@
 
 Własna pętla w stylu CleanRL zamiast Stable-Baselines3: obserwacje są grafami, a później chcemy
 trenować na wielu sieciach o różnych rozmiarach, czego SB3 nie obsługuje.
+
+Względem podstawowego PPO:
+- doby treningowe losujemy z tych samych typów co w benchmarku (randomizacja domeny, seedy rozłączne
+  z testowymi), także z losowymi poziomami startowymi zbiorników;
+- sygnał uczenia (``Objective``) nie musi być nagrodą środowiska: koszt energii + λ × naruszenia,
+  ze stałym λ albo z λ dobieranym w trakcie (PPO-Lagrangian z regulatorem PID, Stooke i in. 2020);
+- checkpoint wybieramy na dobach walidacyjnych z tych samych scenariuszy co benchmark (inne seedy)
+  według hierarchii benchmarku: najpierw doby bez naruszeń, potem koszt skorygowany.
 """
 
 from __future__ import annotations
 
 import csv
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -15,12 +24,14 @@ import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 
-from pump_scheduling.baselines import run_day
+from pump_scheduling.baselines import DayRecorder, final_level_violation, step_violations
+from pump_scheduling.benchmark.scenarios import Day, sample_training_day, validation_days
 from pump_scheduling.env import EDGE_FEATURES, GLOBAL_FEATURES, NODE_FEATURES, PumpSchedulingEnv, make_env
 from pump_scheduling.models import GNNActorCritic, batch_graphs
 
 EPISODE_METRICS = ("energy_cost", "pressure_violations", "tank_violations", "switches")
-EVAL_METRICS = ("reward", "energy_cost", "pressure_violations", "tank_violations", "final_level_deficit", "switches")
+VAL_METRICS = ("feasible", "adjusted_cost", "energy_cost", "pressure_violation_node_hours", "tank_violation_hours",
+               "final_level_deficit_max", "switches", "reward")  # fmt: skip
 
 
 class RunningMeanStd:
@@ -35,6 +46,69 @@ class RunningMeanStd:
         self.mean += delta * n / total
         self.var = (self.var * self.count + batch_var * n + delta**2 * self.count * n / total) / total
         self.count = total
+
+
+class Objective:
+    """Sygnał uczenia liczony z ``info`` środowiska.
+
+    - ``type: env``: nagroda środowiska (ta sama, którą optymalizują MPC i GA);
+    - ``type: penalty``: −(koszt energii + ``switch_weight`` × przełączenia na pompę + λ × koszt
+      naruszeń), λ stałe;
+    - ``type: lagrangian``: jak ``penalty``, ale λ dobiera regulator PID tak, żeby średnia liczba
+      naruszeń na dobę zeszła do ``budget`` (Stooke i in. 2020, PPO-Lagrangian).
+
+    Koszt naruszeń w kroku = liczba naruszeń + ``shaping`` × ich ciągła miara, która wskazuje
+    kierunek poprawy. Każde z naruszeń liczy się jako 1:
+    - krok z ciśnieniem poza zakresem w którymkolwiek węźle;
+    - krok, po którym któryś zbiornik jest pusty lub pełny;
+    - koniec doby z którymkolwiek zbiornikiem poniżej poziomu docelowego + ``final_margin``.
+    Benchmark wymaga tylko poziomu docelowego (z tolerancją 1% zakresu), ale polityka zna popyt
+    tylko z prognozy: z zapasem kończy dobę nad progiem także wtedy, gdy popyt okaże się wyższy.
+    """
+
+    def __init__(self, cfg: Mapping[str, Any], env: PumpSchedulingEnv):
+        self.type = cfg["type"]
+        if self.type not in ("env", "penalty", "lagrangian"):
+            raise ValueError("objective.type: env | penalty | lagrangian")
+        self.switch_weight = float(cfg.get("switch_weight", 0.05))
+        self.shaping = float(cfg.get("shaping", 10.0))
+        self.final_margin = float(cfg.get("final_margin", 0.0))
+        self.lam = float(cfg.get("lambda_init", 1.0))
+        self.budget = float(cfg.get("budget", 0.0))
+        self.kp, self.ki, self.kd = (float(cfg.get(k, 0.0)) for k in ("kp", "ki", "kd"))
+        self.lambda_max = float(cfg.get("lambda_max", 100.0))
+        self._integral, self._previous = self.lam, None
+        self.n_pumps = len(env.pump_ids)
+        self.tol = env.tank_bound_tol
+
+    def reward(
+        self, env_reward: float, info: Mapping[str, Any], terminated: bool, target: np.ndarray
+    ) -> tuple[float, float, float]:
+        """(sygnał uczenia, liczba naruszeń wg celu, liczba naruszeń wg benchmarku) w kroku.
+
+        ``target``: poziomy docelowe zbiorników na koniec doby (``env.final_level_target``).
+        """
+        count, shaped = step_violations(info)
+        benchmark = count
+        if terminated:
+            benchmark += float(info["final_level_deficit_max"] > self.tol)
+            final_count, final_shaped = final_level_violation(info["tank_levels"], target, self.final_margin)
+            count, shaped = count + final_count, shaped + final_shaped
+        if self.type == "env":
+            return env_reward, count, benchmark
+        energy = float(info["energy_cost_norm"]) + self.switch_weight * info["switches"] / self.n_pumps
+        return -(energy + self.lam * (count + self.shaping * shaped)), count, benchmark
+
+    def update(self, episode_violations: Sequence[float]) -> None:
+        """Krok regulatora PID po iteracji; uchyb = średnia liczba naruszeń na dobę − ``budget``."""
+        if self.type != "lagrangian" or not len(episode_violations):
+            return
+        jc = float(np.mean(episode_violations))
+        error = jc - self.budget
+        self._integral = max(0.0, self._integral + self.ki * error)
+        derivative = max(0.0, jc - self._previous) if self._previous is not None else 0.0
+        self._previous = jc
+        self.lam = float(np.clip(self.kp * error + self._integral + self.kd * derivative, 0.0, self.lambda_max))
 
 
 class PolicyController:
@@ -88,11 +162,50 @@ def _save(path: Path, model: GNNActorCritic, cfg: DictConfig, **extra: Any) -> N
     )
 
 
-def _evaluate(env: PumpSchedulingEnv, model: GNNActorCritic, device: torch.device, seed: int, days: int) -> dict[str, float]:
-    """Średnie metryki deterministycznej polityki na dobach walidacyjnych (seedy inne niż testowe)."""
-    controller = PolicyController(model, deterministic=True, device=device)
-    rows = [run_day(env, controller, seed=seed + day) for day in range(days)]
-    return {key: float(np.mean([row[key] for row in rows])) for key in EVAL_METRICS}
+def _split_actions(actions: torch.Tensor, pump_graph: torch.Tensor, n_graphs: int) -> list[np.ndarray]:
+    counts = torch.bincount(pump_graph, minlength=n_graphs).cpu().numpy()
+    return np.split(actions.cpu().numpy(), np.cumsum(counts)[:-1])
+
+
+@torch.no_grad()
+def evaluate_days(
+    model: GNNActorCritic, envs: Sequence[PumpSchedulingEnv], days: Sequence[Day], device: torch.device
+) -> list[dict[str, Any]]:
+    """Metryki protokołu deterministycznej polityki na podanych dobach.
+
+    Doby idą wsadowo (jedno środowisko na dobę, jedno przejście sieci przez wszystkie grafy naraz);
+    metryki zbiera ten sam ``DayRecorder`` co ``run_day`` w benchmarku.
+    """
+    rows: list[dict[str, Any]] = []
+    for lo in range(0, len(days), len(envs)):
+        chunk = days[lo : lo + len(envs)]
+        active = envs[: len(chunk)]
+        obs = [env.reset(seed=day.seed, options=day.options)[0] for env, day in zip(active, chunk)]
+        recorders = [DayRecorder(env) for env in active]
+        done = False
+        while not done:  # wszystkie doby mają tyle samo kroków
+            batch = batch_graphs(obs, device)
+            actions, _, _ = model.act(batch, deterministic=True)
+            for i, action in enumerate(_split_actions(actions, batch.pump_graph, len(obs))):
+                obs[i], reward, terminated, truncated, info = active[i].step(action)
+                recorders[i].add(reward, info)
+                done = terminated or truncated
+        rows += [{"scenario": day.scenario, **rec.result()} for day, rec in zip(chunk, recorders)]
+    return rows
+
+
+def validation_summary(rows: Sequence[Mapping[str, Any]], env: PumpSchedulingEnv, cost_weight: float) -> dict[str, float]:
+    """Średnie metryk walidacji i wynik do wyboru checkpointu.
+
+    ``score`` = odsetek dób bez naruszeń − ``cost_weight`` × koszt skorygowany / (koszt doby ze
+    wszystkimi pompami przy najwyższej cenie). Na Net3 koszt to ok. 45% tej wartości, więc przy
+    ``cost_weight`` = 2 1 p.p. dób bez naruszeń waży tyle co ok. 1% kosztu: najpierw bezpieczeństwo, potem koszt.
+    """
+    out = {key: float(np.mean([row[key] for row in rows])) for key in VAL_METRICS}
+    normal = [row["feasible"] for row in rows if row["scenario"] == "normal"]
+    out["feasible_normal"] = float(np.mean(normal)) if normal else float("nan")
+    out["score"] = out["feasible"] - cost_weight * out["adjusted_cost"] / (env.energy_ref * env.n_steps)
+    return out
 
 
 class _CsvLog:
@@ -117,36 +230,52 @@ def train(cfg: DictConfig, out_dir: Path) -> Path:
     algo = cfg.algo
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
+    day_rng = np.random.default_rng([cfg.seed, 7])  # osobny strumień do losowania dób treningowych
     if cfg.get("threads"):
         torch.set_num_threads(cfg.threads)
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if cfg.device == "auto" else cfg.device)
+    torch.backends.cuda.matmul.allow_tf32 = True  # mnożenia macierzy na rdzeniach tensorowych (ok. 2× szybsza aktualizacja)
 
     envs = [make_env(cfg.network, cfg.env) for _ in range(algo.n_envs)]
-    eval_env = make_env(cfg.network, cfg.env)
     if envs[0].action_type != "onoff":
         raise NotImplementedError("Polityka GNN obsługuje na razie tylko action_type=onoff")
+    scenarios = OmegaConf.to_container(cfg.scenarios, resolve=True)
+    mix = OmegaConf.to_container(algo.train_mix, resolve=True)
+    tank_range = tuple(algo.tank_range)
+    val_days = validation_days(scenarios, OmegaConf.to_container(algo.val.per_scenario), envs[0])
+    val_envs = [make_env(cfg.network, cfg.env) for _ in range(min(len(val_days), algo.val.envs))]
+    objective = Objective(OmegaConf.to_container(algo.objective, resolve=True), envs[0])
+
     model_kwargs = {k: v for k, v in cfg.model.items() if k != "name"}
     model = GNNActorCritic(len(NODE_FEATURES), len(EDGE_FEATURES), len(GLOBAL_FEATURES), **model_kwargs).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=algo.lr, eps=1e-5)
+    optimizer = torch.optim.Adam(model.parameters(), lr=algo.lr, eps=1e-5, fused=device.type == "cuda")
 
     n_envs, n_steps = algo.n_envs, algo.n_steps
     batch_size = n_envs * n_steps
     minibatch_size = batch_size // algo.minibatches
     n_iterations = max(1, algo.total_steps // batch_size)
+    ent_start, ent_end = algo.ent_coef, algo.get("ent_coef_end", algo.ent_coef)
     print(f"PPO + GNN na sieci {cfg.network.name}: {n_iterations} iteracji po {batch_size} kroków, "
-          f"{sum(p.numel() for p in model.parameters())} parametrów, urządzenie {device}")  # fmt: skip
+          f"{sum(p.numel() for p in model.parameters())} parametrów, urządzenie {device}, "
+          f"cel: {objective.type}, walidacja: {len(val_days)} dób")  # fmt: skip
 
-    # Seedy treningowe od 10 000 w górę: nie pokrywają się z dobami walidacyjnymi ani testowymi.
-    obs = [env.reset(seed=10_000 * (cfg.seed + 1) + i)[0] for i, env in enumerate(envs)]
+    def new_day(env: PumpSchedulingEnv) -> dict[str, np.ndarray]:
+        day = sample_training_day(scenarios, mix, env, day_rng, algo.random_tanks, tank_range)
+        return env.reset(seed=day.seed, options=day.options)[0]
+
+    obs = [new_day(env) for env in envs]
     ret_rms, running_return = RunningMeanStd(), np.zeros(n_envs)
-    episode = [dict.fromkeys(("reward", *EPISODE_METRICS), 0.0) for _ in range(n_envs)]
+    keys = ("reward", "objective", "violations", "benchmark_violations", *EPISODE_METRICS)
+    episode = [dict.fromkeys(keys, 0.0) for _ in range(n_envs)]
     progress, eval_log = _CsvLog(out_dir / "progress.csv"), _CsvLog(out_dir / "eval.csv")
-    best_reward, global_step, start = -np.inf, 0, time.perf_counter()
+    best_score, global_step, start = -np.inf, 0, time.perf_counter()
 
     try:
         for iteration in range(1, n_iterations + 1):
+            frac = (iteration - 1) / n_iterations
             if algo.anneal_lr:
-                optimizer.param_groups[0]["lr"] = algo.lr * (1.0 - (iteration - 1) / n_iterations)
+                optimizer.param_groups[0]["lr"] = algo.lr * (1.0 - frac)
+            ent_coef = ent_start + (ent_end - ent_start) * frac
 
             # ---- zbieranie doświadczeń
             obs_buf, act_buf = [], []
@@ -157,23 +286,30 @@ def train(cfg: DictConfig, out_dir: Path) -> Path:
                 batch = batch_graphs(obs, device)
                 with torch.no_grad():
                     actions, logp, value = model.act(batch)
-                counts = torch.bincount(batch.pump_graph, minlength=n_envs).cpu().numpy()
-                per_env = np.split(actions.cpu().numpy(), np.cumsum(counts)[:-1])
+                per_env = _split_actions(actions, batch.pump_graph, n_envs)
                 obs_buf.append(obs)
                 act_buf.append(per_env)
                 logp_buf[t], val_buf[t] = logp.cpu().numpy(), value.cpu().numpy()
 
                 next_obs = []
                 for i, env in enumerate(envs):
-                    o, reward, terminated, truncated, info = env.step(per_env[i])
-                    rew_buf[t, i], done_buf[t, i] = reward, terminated or truncated
-                    episode[i]["reward"] += reward
+                    o, env_reward, terminated, truncated, info = env.step(per_env[i])
+                    done = terminated or truncated
+                    reward, violations, benchmark = objective.reward(env_reward, info, terminated, env.final_level_target)
+                    rew_buf[t, i], done_buf[t, i] = reward, done
+                    ep = episode[i]
+                    ep["reward"] += env_reward
+                    ep["objective"] += reward
+                    ep["violations"] += violations
+                    ep["benchmark_violations"] += benchmark
                     for key in EPISODE_METRICS:
-                        episode[i][key] += info[key]
-                    if terminated or truncated:
-                        finished.append({**episode[i], "final_level_deficit": info["final_level_deficit"]})
-                        episode[i] = dict.fromkeys(episode[i], 0.0)
-                        o, _ = env.reset()
+                        ep[key] += info[key]
+                    if done:
+                        ep.update(final_level_deficit_max=info["final_level_deficit_max"],
+                                  feasible=float(ep["benchmark_violations"] == 0))  # fmt: skip
+                        finished.append(ep)
+                        episode[i] = dict.fromkeys(keys, 0.0)
+                        o = new_day(env)
                     next_obs.append(o)
                 obs = next_obs
                 global_step += n_envs
@@ -221,7 +357,7 @@ def train(cfg: DictConfig, out_dir: Path) -> Path:
                     adv = (adv - adv.mean()) / (adv.std() + 1e-8)
                     pg_loss = torch.max(-adv * ratio, -adv * ratio.clamp(1 - algo.clip, 1 + algo.clip)).mean()
                     v_loss = 0.5 * ((new_value - b_ret[idx]) ** 2).mean()
-                    loss = pg_loss + algo.vf_coef * v_loss - algo.ent_coef * entropy.mean()
+                    loss = pg_loss + algo.vf_coef * v_loss - ent_coef * entropy.mean()
                     optimizer.zero_grad()
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), algo.max_grad_norm)
@@ -232,33 +368,37 @@ def train(cfg: DictConfig, out_dir: Path) -> Path:
                         stats["entropy"].append(entropy.mean().item())
                         stats["approx_kl"].append(((ratio - 1) - log_ratio).mean().item())
                         stats["clipfrac"].append(((ratio - 1).abs() > algo.clip).float().mean().item())
+            objective.update([ep["violations"] for ep in finished])
 
             # ---- logi
             explained_var = 1.0 - np.var(returns - val_buf) / (np.var(returns) + 1e-8)
             row = {"iteration": iteration, "steps": global_step, "lr": optimizer.param_groups[0]["lr"]}
-            for key in ("reward", *EPISODE_METRICS, "final_level_deficit"):
+            for key in ("reward", "objective", "violations", "feasible", *EPISODE_METRICS, "final_level_deficit_max"):
                 row[f"train_{key}"] = float(np.mean([ep[key] for ep in finished])) if finished else float("nan")
             row.update({key: float(np.mean(values)) for key, values in stats.items()})
-            row.update(explained_var=float(explained_var), fps=global_step / (time.perf_counter() - start))
+            row.update(lam=objective.lam, ent_coef=ent_coef, explained_var=float(explained_var),
+                       fps=global_step / (time.perf_counter() - start))  # fmt: skip
             progress.write(row)
 
             if iteration % algo.eval_every == 0 or iteration == n_iterations:
-                metrics = _evaluate(eval_env, model, device, algo.eval_seed, algo.eval_days)
-                eval_log.write({"iteration": iteration, "steps": global_step, **metrics})
+                rows = evaluate_days(model, val_envs, val_days, device)
+                metrics = validation_summary(rows, envs[0], algo.select_cost_weight)
+                eval_log.write({"iteration": iteration, "steps": global_step, "lam": objective.lam, **metrics})
                 elapsed = time.perf_counter() - start
-                if metrics["reward"] > best_reward:
-                    best_reward = metrics["reward"]
+                if metrics["score"] > best_score:
+                    best_score = metrics["score"]
                     _save(out_dir / "best.pt", model, cfg, steps=global_step, eval=metrics, train_time_s=elapsed)
                 _save(out_dir / "last.pt", model, cfg, steps=global_step, eval=metrics, train_time_s=elapsed)
                 print(
-                    f"[{global_step:>8d} kroków, {row['fps']:.0f}/s] trening: nagroda {row['train_reward']:.2f} | "
-                    f"walidacja: nagroda {metrics['reward']:.2f}, koszt {metrics['energy_cost']:.0f}, "
-                    f"narusz. ciśn. {metrics['pressure_violations']:.1f}, zbiorn. {metrics['tank_violations']:.1f}, "
-                    f"spadek poziomów {metrics['final_level_deficit']:.3f}, przełączenia {metrics['switches']:.1f}"
+                    f"[{global_step:>8d} kroków, {row['fps']:.0f}/s] trening: bez naruszeń {row['train_feasible']:.2f}, "
+                    f"lambda {objective.lam:.2f} | walidacja: bez naruszeń {metrics['feasible']:.2f}, "
+                    f"koszt skoryg. {metrics['adjusted_cost']:.0f}, ciśn. {metrics['pressure_violation_node_hours']:.1f} węzło-h, "
+                    f"zbiorn. {metrics['tank_violation_hours']:.1f} h, spadek max {metrics['final_level_deficit_max']:.3f}, "
+                    f"przełączenia {metrics['switches']:.1f}, wynik {metrics['score']:.3f}"
                 )
     finally:
         progress.close()
         eval_log.close()
-        for env in (*envs, eval_env):
+        for env in (*envs, *val_envs):
             env.close()
     return out_dir / "best.pt"

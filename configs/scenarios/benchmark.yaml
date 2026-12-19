@@ -1,0 +1,38 @@
+# Scenariusze dób testowych benchmarku (docs/benchmark/README.md). Korzystają z nich benchmark
+# (doby testowe) i trening RL (randomizacja dób treningowych i doby walidacyjne z innymi seedami).
+# Doby testowe: seedy seed..seed+days-1, osobne zakresy dla każdego scenariusza.
+# Godziny zdarzeń losowane z przedziałów [od, do] (włącznie), osobnym generatorem z seeda doby.
+normal:
+  description: zwykłe doby, popyt z losowym mnożnikiem całej sieci (σ = 0,1) i węzłów (σ = 0,05)
+  days: 30
+  seed: 1000
+high_demand:
+  description: popyt wyższy o 20–30%
+  days: 10
+  seed: 2000
+  demand_scale: [1.2, 1.3]
+low_demand:
+  description: popyt niższy o 20–30%
+  days: 10
+  seed: 3000
+  demand_scale: [0.7, 0.8]
+low_tanks:
+  description: zbiorniki na starcie doby wypełnione w 10–30%
+  days: 10
+  seed: 4000
+  tank_levels: [0.1, 0.3]
+pump_outage:
+  description: awaria losowej pompy na 8 h, start między 6:00 a 14:00
+  days: 10
+  seed: 5000
+  pump_outage: {duration_h: 8, start_h: [6, 14]}
+fire:
+  description: pożar w losowym węźle, 30% średniego popytu sieci przez 3 h, start między 8:00 a 18:00
+  days: 10
+  seed: 6000
+  fire: {flow_frac: 0.3, duration_h: 3, start_h: [8, 18]}
+leak:
+  description: wyciek w losowym węźle od godziny 0–12 do końca doby, 10% średniego popytu przy typowym ciśnieniu
+  days: 10
+  seed: 7000
+  leak: {flow_frac: 0.1, start_h: [0, 12], duration_h: null}
