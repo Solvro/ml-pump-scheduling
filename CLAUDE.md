@@ -151,10 +151,28 @@ The design rationale and literature are in `docs/research/gnn_rl.md`; the user-f
 - A network config may define `pump_tank` (pump id → tank id); baseline configs read it with `${oc.select:network.pump_tank,null}`.
 - `version_base="1.3"` means Hydra does not change the working directory: relative paths, such as a `.inp` `source`, resolve from the directory the script is started in.
 
+## Agents and workflows
+
+Shared Claude Code setup lives in `.claude/` (agents, skills, hooks, settings); the human-facing description and setup for a new machine are in `AGENTS.md`. Subagents start without this conversation, so pass them the plan, paths and decisions. Do small, single-file changes yourself: a cold subagent costs more than it saves.
+
+- `implementer` (Sonnet): a planned change that spans several files or touches env semantics. Never let it choose the method.
+- `reviewer` (Opus, fresh context, read-only): after a non-trivial change in `src/` or `configs/`, and as the second opinion on plans, derivations (e.g. MILP) and conclusions before acting on them. Confirmed findings go back to the same `implementer` via SendMessage.
+- `results-analyst` (Opus, read-only): any claim that one method beats another, and summaries of benchmark output.
+- `researcher` (Opus): literature before a new method; edits only `docs/research/`.
+- Broad code search: the built-in Explore agent with `model: haiku`.
+- Skills: `/experiment <hypothesis>`, `/bench [smoke]`, `/issue <n>` (user-invoked only).
+
+Rules:
+- Before proposing or running an experiment, read `docs/experiments/README.md`. Every experiment, including failed ones, gets an entry there.
+- The team works on different machines. Ask before starting a training run on this one (state the detected hardware and estimated time); that one approval covers the pilot and the 5 seeds.
+- Long jobs run in the main conversation with `run_in_background`, not in a subagent. Read training logs through `.claude/skills/experiment/digest.py`, not as raw CSV.
+- `results-analyst` and `researcher` do not load this file (`omitClaudeMd`). When a rule they rely on changes (metrics, protocol, rejected alternatives), update their prompts in `.claude/agents/`.
+- Hooks (`.claude/hooks/guard.py`) block benchmark and training from overlapping, warn about `*_numpy` getters and `*_FEATURES` changes, and remind about `docs/`.
+
 ## Conventions
 
 - Talk to the user in Polish. Code comments, docstrings, config comments and GitHub issues are in Polish.
-- `docs/` holds Polish markdown docs for the team, one subfolder per area (`baselines/`, `benchmark/`, `models/`, `research/`). When a feature changes, update its doc.
+- `docs/` holds Polish markdown docs for the team, one subfolder per area (`baselines/`, `benchmark/`, `experiments/`, `models/`, `research/`). When a feature changes, update its doc.
 - Keep the src layout: new code goes into subpackages of `src/pump_scheduling/` (e.g. `models`, `baselines`, `generator`). `src/main.py` is a leftover from `uv init` and lies outside the package.
 - `.gitignore` anchors the venv patterns to the root (`/env/`). `configs/env/` and `src/pump_scheduling/env/` are code, and an unanchored `env/` once dropped them from a commit.
-- Development is on Windows, and the repo path contains a non-ASCII character (`wodociągownik`); some console output mangles it. Ripgrep-based search skips the gitignored `.venv`, so search installed packages from the shell instead.
+- Development is on Windows and Linux. On the Windows machine the repo path contains a non-ASCII character (`wodociągownik`); some console output mangles it. Ripgrep-based search skips the gitignored `.venv`, so search installed packages from the shell instead.

@@ -18,7 +18,7 @@ days_limit: null      # obcina liczbę dób w każdym scenariuszu (tylko do test
 publish: null         # np. docs/benchmark/results.md: kopia raportu do dokumentacji
 
 # Podział sieci. Sieć treningową zapisuje checkpoint (network w configs/train.yaml); trening i strojenie
-# hiperparametrów (walidacja na dobach 500+) odbywają się tylko na sieciach spoza holdout_networks.
+# hiperparametrów (walidacja: seedy testowe + 50 000, validation_days) tylko na sieciach spoza holdout_networks.
 # networks: sieci testowe benchmarku; metoda uczona na innej sieci jest na niej oznaczana jako zero-shot.
 # holdout_networks: tylko do testu zero-shot; checkpoint trenowany na nich przerywa benchmark błędem.
 networks: [net3, net1]

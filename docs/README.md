@@ -9,3 +9,4 @@ Opis funkcjonalności repozytorium. Każdy obszar ma osobny podfolder.
   w [benchmark/results.md](benchmark/results.md).
 - [models/](models/gnn_ppo.md): modele RL; na razie polityka GNN trenowana PPO na jednej sieci (Net3).
 - [research/](research/gnn_rl.md): przeglądy literatury: GNN + RL do sterowania pompami, ograniczenia w RL (kara, Lagrange) i strojenie PPO.
+- [experiments/](experiments/README.md): dziennik eksperymentów: hipoteza, konfiguracja, wynik i wniosek, także z nieudanych prób.

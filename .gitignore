@@ -52,3 +52,7 @@ multirun/
 
 # Local files
 .local
+
+# Claude Code: ustawienia prywatne (reszta .claude/ jest wspólna)
+.claude/settings.local.json
+.claude/worktrees/
