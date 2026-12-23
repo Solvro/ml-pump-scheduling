@@ -26,6 +26,10 @@ ok. 25 min na stacji z 28 wątkami CPU. Najdroższe są MPC (ok. 0,4 s na decyzj
 Benchmark da się wznawiać. Każde zadanie (metoda × checkpoint × sieć × scenariusz) zapisuje własny plik
 w `jobs/`, a ponowne uruchomienie pomija zadania, które już mają wyniki. Dzięki temu po dodaniu
 nowej metody do configu liczy się tylko ona. `overwrite=true` liczy wszystko od nowa.
+Każdy wiersz ma `fingerprint`: odcisk configu metody, środowiska, sieci, scenariusza, checkpointu
+(z datą modyfikacji) i `RESULTS_VERSION` z `benchmark/runner.py`. Zadanie z innym odciskiem liczy się
+od nowa. Zmiany kodu, które zmieniają wyniki przy tym samym configu, wymagają podniesienia
+`RESULTS_VERSION`. Pliki sprzed odcisków są pomijane jako gotowe (z ostrzeżeniem).
 
 ## Hierarchia metryk
 
@@ -144,7 +148,8 @@ opcja `events` w `reset`):
   ciśnieniu sieci (średnia z węzłów przy wszystkich pompach włączonych) wyciek dawał zadany ułamek
   średniego popytu. Woda z wycieku nie liczy się do popytu ani niedoboru, ale ją raportujemy (`leak_m3`).
 
-Zdarzenie zaczyna i kończy się na granicy kroku decyzyjnego (1 h).
+Zdarzenie zaczyna i kończy się na granicy kroku decyzyjnego (1 h): działa w każdym kroku, który zachodzi
+na przedział `[start_h, end_h)`, więc godzina niecałkowita włącza cały krok. Scenariusze losują pełne godziny.
 
 ## Informacja dostępna dla metod
 
@@ -167,7 +172,7 @@ doby (`forecast_rest`). Prognoza to stały dobowy wzorzec z pliku `.inp` razy mn
 sama informacja co prognoza na 24 h, tylko w skrócie; przebieg wzorca w ciągu doby polityka musi
 wyuczyć, a MPC dostaje go wprost.
 
-Zdarzenia obie metody widzą od chwili wystąpienia: MPC przez `current_state(env, events="known")`
+Zdarzenia obie metody widzą od początku kroku, w którym wystąpiły (od tej samej chwili, od której działają w symulacji): MPC przez `current_state(env, events="known")`
 (zakłada, że zdarzenie potrwa do końca horyzontu, bo nie wie, kiedy awarię usuną), RL przez cechy
 obserwacji: dostępność pompy w bieżącym kroku (`available`) oraz dodatkowy pobór aktywnego pożaru
 lub wycieku w węźle (`event_demand`). Obie znają też poziom docelowy zbiorników na koniec doby

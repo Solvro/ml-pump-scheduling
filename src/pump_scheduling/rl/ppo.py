@@ -26,7 +26,15 @@ from omegaconf import DictConfig, OmegaConf
 
 from pump_scheduling.baselines import DayRecorder, final_level_violation, step_violations
 from pump_scheduling.benchmark.scenarios import Day, sample_training_day, validation_days
-from pump_scheduling.env import EDGE_FEATURES, GLOBAL_FEATURES, NODE_FEATURES, PumpSchedulingEnv, make_env
+from pump_scheduling.env import (
+    EDGE_FEATURES,
+    GLOBAL_FEATURES,
+    N_BASE_GLOBALS,
+    NODE_FEATURES,
+    PRIVILEGED_FEATURES,
+    PumpSchedulingEnv,
+    make_env,
+)
 from pump_scheduling.models import GNNActorCritic, batch_graphs
 
 EPISODE_METRICS = ("energy_cost", "pressure_violations", "tank_violations", "switches")
@@ -64,6 +72,16 @@ class Objective:
     - koniec doby z którymkolwiek zbiornikiem poniżej poziomu docelowego + ``final_margin``.
     Benchmark wymaga tylko poziomu docelowego (z tolerancją 1% zakresu), ale polityka zna popyt
     tylko z prognozy: z zapasem kończy dobę nad progiem także wtedy, gdy popyt okaże się wyższy.
+
+    Sygnał dzieli się na część energii ``r`` = −(koszt energii + przełączenia) i koszt naruszeń
+    ``c`` = liczba + ``shaping`` × miara; łącznie r − λ·c. Z osobnym krytykiem kosztu PPO liczy
+    przewagi obu części osobno (``rl/ppo.py: train``).
+
+    ``potential_shaping`` > 0 dodaje do ``r`` kształtowanie potencjałem (Ng i in. 1999):
+    F = Φ(s') − Φ(s), Φ = waga × wartość wody w zbiornikach ponad poziom docelowy (ujemna poniżej),
+    wyceniona kosztem dopompowania po najtańszej taryfie (w jednostkach ``energy_ref``), Φ = 0 na końcu
+    doby. Przy gamma = 1 suma F w dobie wynosi −Φ(s0), więc optymalna polityka się nie zmienia, a skutek
+    spadku poziomu widać od razu, nie dopiero o północy.
     """
 
     def __init__(self, cfg: Mapping[str, Any], env: PumpSchedulingEnv):
@@ -80,13 +98,22 @@ class Objective:
         self._integral, self._previous = self.lam, None
         self.n_pumps = len(env.pump_ids)
         self.tol = env.tank_bound_tol
+        self.potential_weight = float(cfg.get("potential_shaping", 0.0))
+        self._water_value = env.tank_refill_cost / env.energy_ref  # pełny zakres zbiornika w jednostkach energii
+
+    def potential(self, levels: np.ndarray, target: np.ndarray, terminal: bool) -> float:
+        """Φ(s): wartość wody w zbiornikach względem celu; 0 w stanie końcowym i przy wyłączonym kształtowaniu."""
+        if terminal or not self.potential_weight:
+            return 0.0
+        return self.potential_weight * float((np.asarray(levels) - np.asarray(target)) @ self._water_value)
 
     def reward(
         self, env_reward: float, info: Mapping[str, Any], terminated: bool, target: np.ndarray
-    ) -> tuple[float, float, float]:
-        """(sygnał uczenia, liczba naruszeń wg celu, liczba naruszeń wg benchmarku) w kroku.
+    ) -> tuple[float, float, float, float]:
+        """(część energii r, koszt naruszeń c, liczba naruszeń wg celu, liczba wg benchmarku) w kroku.
 
-        ``target``: poziomy docelowe zbiorników na koniec doby (``env.final_level_target``).
+        Sygnał uczenia to r − λ·c. ``target``: poziomy docelowe zbiorników na koniec doby
+        (``env.final_level_target``). Kształtowanie potencjałem dodaje pętla treningu.
         """
         count, shaped = step_violations(info)
         benchmark = count
@@ -95,9 +122,9 @@ class Objective:
             final_count, final_shaped = final_level_violation(info["tank_levels"], target, self.final_margin)
             count, shaped = count + final_count, shaped + final_shaped
         if self.type == "env":
-            return env_reward, count, benchmark
+            return env_reward, 0.0, count, benchmark
         energy = float(info["energy_cost_norm"]) + self.switch_weight * info["switches"] / self.n_pumps
-        return -(energy + self.lam * (count + self.shaping * shaped)), count, benchmark
+        return -energy, count + self.shaping * shaped, count, benchmark
 
     def update(self, episode_violations: Sequence[float]) -> None:
         """Krok regulatora PID po iteracji; uchyb = średnia liczba naruszeń na dobę − ``budget``."""
@@ -246,9 +273,14 @@ def train(cfg: DictConfig, out_dir: Path) -> Path:
     val_envs = [make_env(cfg.network, cfg.env) for _ in range(min(len(val_days), algo.val.envs))]
     objective = Objective(OmegaConf.to_container(algo.objective, resolve=True), envs[0])
 
-    model_kwargs = {k: v for k, v in cfg.model.items() if k != "name"}
-    model = GNNActorCritic(len(NODE_FEATURES), len(EDGE_FEATURES), len(GLOBAL_FEATURES), **model_kwargs).to(device)
+    model_cfg = {k: v for k, v in cfg.model.items() if k not in ("name", "forecast_profile", "privileged_critic")}
+    global_dim = len(GLOBAL_FEATURES) if cfg.model.get("forecast_profile") else N_BASE_GLOBALS
+    privileged_dim = len(PRIVILEGED_FEATURES) if cfg.model.get("privileged_critic") else 0
+    model = GNNActorCritic(
+        len(NODE_FEATURES), len(EDGE_FEATURES), global_dim, privileged_dim=privileged_dim, **model_cfg
+    ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=algo.lr, eps=1e-5, fused=device.type == "cuda")
+    n_values = model.n_values  # 1: jeden krytyk na sygnał r − λ·c; 2: osobno energia i naruszenia
 
     n_envs, n_steps = algo.n_envs, algo.n_steps
     batch_size = n_envs * n_steps
@@ -257,14 +289,23 @@ def train(cfg: DictConfig, out_dir: Path) -> Path:
     ent_start, ent_end = algo.ent_coef, algo.get("ent_coef_end", algo.ent_coef)
     print(f"PPO + GNN na sieci {cfg.network.name}: {n_iterations} iteracji po {batch_size} kroków, "
           f"{sum(p.numel() for p in model.parameters())} parametrów, urządzenie {device}, "
-          f"cel: {objective.type}, walidacja: {len(val_days)} dób")  # fmt: skip
+          f"cel: {objective.type}, krytyki: {n_values}, informacja uprzywilejowana: {bool(privileged_dim)}, "
+          f"walidacja: {len(val_days)} dób")  # fmt: skip
+
+    def with_privileged(env: PumpSchedulingEnv, o: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        if privileged_dim:  # tylko dla krytyka; aktor tego wektora nie czyta
+            o["privileged"] = env.privileged_features()
+        return o
 
     def new_day(env: PumpSchedulingEnv) -> dict[str, np.ndarray]:
         day = sample_training_day(scenarios, mix, env, day_rng, algo.random_tanks, tank_range)
-        return env.reset(seed=day.seed, options=day.options)[0]
+        return with_privileged(env, env.reset(seed=day.seed, options=day.options)[0])
 
     obs = [new_day(env) for env in envs]
-    ret_rms, running_return = RunningMeanStd(), np.zeros(n_envs)
+    phi = np.array([objective.potential(env.tank_levels, env.final_level_target, False) for env in envs])
+    # Skale zwrotów do normalizacji (jak VecNormalize): jedna dla r − λ·c albo osobno dla r i c.
+    ret_rms = [RunningMeanStd() for _ in range(n_values)]
+    running_return = np.zeros((n_values, n_envs))
     keys = ("reward", "objective", "violations", "benchmark_violations", *EPISODE_METRICS)
     episode = [dict.fromkeys(keys, 0.0) for _ in range(n_envs)]
     progress, eval_log = _CsvLog(out_dir / "progress.csv"), _CsvLog(out_dir / "eval.csv")
@@ -279,27 +320,30 @@ def train(cfg: DictConfig, out_dir: Path) -> Path:
 
             # ---- zbieranie doświadczeń
             obs_buf, act_buf = [], []
-            logp_buf, val_buf = np.zeros((n_steps, n_envs)), np.zeros((n_steps, n_envs))
-            rew_buf, done_buf = np.zeros((n_steps, n_envs)), np.zeros((n_steps, n_envs))
+            logp_buf, val_buf = np.zeros((n_steps, n_envs)), np.zeros((n_steps, n_envs, n_values))
+            r_buf, c_buf, done_buf = np.zeros((n_steps, n_envs)), np.zeros((n_steps, n_envs)), np.zeros((n_steps, n_envs))
             finished: list[dict[str, float]] = []
             for t in range(n_steps):
                 batch = batch_graphs(obs, device)
                 with torch.no_grad():
-                    actions, logp, value = model.act(batch)
+                    actions, logp, values = model.act(batch)
                 per_env = _split_actions(actions, batch.pump_graph, n_envs)
                 obs_buf.append(obs)
                 act_buf.append(per_env)
-                logp_buf[t], val_buf[t] = logp.cpu().numpy(), value.cpu().numpy()
+                logp_buf[t], val_buf[t] = logp.cpu().numpy(), values.cpu().numpy()
 
                 next_obs = []
                 for i, env in enumerate(envs):
                     o, env_reward, terminated, truncated, info = env.step(per_env[i])
                     done = terminated or truncated
-                    reward, violations, benchmark = objective.reward(env_reward, info, terminated, env.final_level_target)
-                    rew_buf[t, i], done_buf[t, i] = reward, done
+                    r, c, violations, benchmark = objective.reward(env_reward, info, terminated, env.final_level_target)
+                    phi_next = objective.potential(info["tank_levels"], env.final_level_target, done)
+                    r += phi_next - phi[i]  # kształtowanie potencjałem (gamma = 1); 0 przy wyłączonym
+                    phi[i] = phi_next
+                    r_buf[t, i], c_buf[t, i], done_buf[t, i] = r, c, done
                     ep = episode[i]
                     ep["reward"] += env_reward
-                    ep["objective"] += reward
+                    ep["objective"] += r - objective.lam * c
                     ep["violations"] += violations
                     ep["benchmark_violations"] += benchmark
                     for key in EPISODE_METRICS:
@@ -310,39 +354,51 @@ def train(cfg: DictConfig, out_dir: Path) -> Path:
                         finished.append(ep)
                         episode[i] = dict.fromkeys(keys, 0.0)
                         o = new_day(env)
+                        phi[i] = objective.potential(env.tank_levels, env.final_level_target, False)
+                    else:
+                        o = with_privileged(env, o)
                     next_obs.append(o)
                 obs = next_obs
                 global_step += n_envs
 
-            # Skalowanie nagrody przez odchylenie zdyskontowanego zwrotu (jak VecNormalize).
+            # Sygnały głów krytyka: [r − λ·c] albo [r, c] (λ stałe w obrębie iteracji).
+            signals = [r_buf - objective.lam * c_buf] if n_values == 1 else [r_buf, c_buf]
+            # Skalowanie przez odchylenie zdyskontowanego zwrotu (jak VecNormalize), osobno dla każdej głowy.
+            scales = np.ones(n_values)
             if algo.normalize_reward:
-                for t in range(n_steps):
-                    running_return = running_return * algo.gamma + rew_buf[t]
-                    ret_rms.update(running_return)
-                    running_return[done_buf[t] > 0] = 0.0
-                rewards = rew_buf / np.sqrt(ret_rms.var + 1e-8)
-            else:
-                rewards = rew_buf
+                for h, signal in enumerate(signals):
+                    for t in range(n_steps):
+                        running_return[h] = running_return[h] * algo.gamma + signal[t]
+                        ret_rms[h].update(running_return[h])
+                        running_return[h][done_buf[t] > 0] = 0.0
+                    scales[h] = np.sqrt(ret_rms[h].var + 1e-8)
+            rewards = np.stack([signal / scale for signal, scale in zip(signals, scales)], axis=-1)
 
-            # ---- GAE
+            # ---- GAE dla każdej głowy (w jednostkach znormalizowanych)
             with torch.no_grad():
-                next_value = model.value(batch_graphs(obs, device)).cpu().numpy()
+                next_value = model.values(batch_graphs(obs, device)).cpu().numpy()
             advantages = np.zeros_like(rewards)
-            last = np.zeros(n_envs)
+            last = np.zeros((n_envs, n_values))
             for t in reversed(range(n_steps)):
                 value_next = next_value if t == n_steps - 1 else val_buf[t + 1]
-                not_done = 1.0 - done_buf[t]
+                not_done = (1.0 - done_buf[t])[:, None]
                 delta = rewards[t] + algo.gamma * value_next * not_done - val_buf[t]
                 last = delta + algo.gamma * algo.gae_lambda * not_done * last
                 advantages[t] = last
             returns = advantages + val_buf
+            if n_values == 1:
+                policy_adv = advantages[..., 0]
+            elif objective.type == "env":  # nagroda środowiska nie ma części naruszeń
+                policy_adv = advantages[..., 0]
+            else:  # przewaga w jednostkach sygnału: A_r − λ·A_c (PPO-Lagrangian z osobnym krytykiem kosztu)
+                policy_adv = advantages[..., 0] * scales[0] - objective.lam * advantages[..., 1] * scales[1]
 
             # ---- aktualizacja
             flat_obs = [o for step in obs_buf for o in step]
             flat_act = [a for step in act_buf for a in step]
             b_logp = torch.as_tensor(logp_buf.reshape(-1), dtype=torch.float32, device=device)
-            b_adv = torch.as_tensor(advantages.reshape(-1), dtype=torch.float32, device=device)
-            b_ret = torch.as_tensor(returns.reshape(-1), dtype=torch.float32, device=device)
+            b_adv = torch.as_tensor(policy_adv.reshape(-1), dtype=torch.float32, device=device)
+            b_ret = torch.as_tensor(returns.reshape(-1, n_values), dtype=torch.float32, device=device)
             stats: dict[str, list[float]] = {"pg_loss": [], "v_loss": [], "entropy": [], "approx_kl": [], "clipfrac": []}
             for _ in range(algo.epochs):
                 perm = rng.permutation(batch_size)
@@ -350,13 +406,14 @@ def train(cfg: DictConfig, out_dir: Path) -> Path:
                     idx = perm[lo : lo + minibatch_size]
                     mb = batch_graphs([flat_obs[i] for i in idx], device)
                     mb_act = torch.as_tensor(np.concatenate([flat_act[i] for i in idx]), dtype=torch.float32, device=device)
-                    new_logp, entropy, new_value = model.evaluate(mb, mb_act)
+                    new_logp, entropy, new_values = model.evaluate(mb, mb_act)
                     log_ratio = new_logp - b_logp[idx]
                     ratio = log_ratio.exp()
                     adv = b_adv[idx]
                     adv = (adv - adv.mean()) / (adv.std() + 1e-8)
                     pg_loss = torch.max(-adv * ratio, -adv * ratio.clamp(1 - algo.clip, 1 + algo.clip)).mean()
-                    v_loss = 0.5 * ((new_value - b_ret[idx]) ** 2).mean()
+                    # suma po głowach: każda głowa ma pełne vf_coef, jak jedyna głowa w wersji z jednym krytykiem
+                    v_loss = 0.5 * ((new_values - b_ret[idx]) ** 2).sum(dim=-1).mean()
                     loss = pg_loss + algo.vf_coef * v_loss - ent_coef * entropy.mean()
                     optimizer.zero_grad()
                     loss.backward()
@@ -371,13 +428,17 @@ def train(cfg: DictConfig, out_dir: Path) -> Path:
             objective.update([ep["violations"] for ep in finished])
 
             # ---- logi
-            explained_var = 1.0 - np.var(returns - val_buf) / (np.var(returns) + 1e-8)
+            def explained(h: int) -> float:
+                return float(1.0 - np.var(returns[..., h] - val_buf[..., h]) / (np.var(returns[..., h]) + 1e-8))
+
             row = {"iteration": iteration, "steps": global_step, "lr": optimizer.param_groups[0]["lr"]}
             for key in ("reward", "objective", "violations", "feasible", *EPISODE_METRICS, "final_level_deficit_max"):
                 row[f"train_{key}"] = float(np.mean([ep[key] for ep in finished])) if finished else float("nan")
             row.update({key: float(np.mean(values)) for key, values in stats.items()})
-            row.update(lam=objective.lam, ent_coef=ent_coef, explained_var=float(explained_var),
+            row.update(lam=objective.lam, ent_coef=ent_coef, explained_var=explained(0),
                        fps=global_step / (time.perf_counter() - start))  # fmt: skip
+            if n_values == 2:
+                row["explained_var_cost"] = explained(1)
             progress.write(row)
 
             if iteration % algo.eval_every == 0 or iteration == n_iterations:
@@ -387,8 +448,10 @@ def train(cfg: DictConfig, out_dir: Path) -> Path:
                 elapsed = time.perf_counter() - start
                 if metrics["score"] > best_score:
                     best_score = metrics["score"]
-                    _save(out_dir / "best.pt", model, cfg, steps=global_step, eval=metrics, train_time_s=elapsed)
-                _save(out_dir / "last.pt", model, cfg, steps=global_step, eval=metrics, train_time_s=elapsed)
+                    _save(out_dir / "best.pt", model, cfg, steps=global_step, eval=metrics, train_time_s=elapsed,
+                          lam=objective.lam)  # fmt: skip
+                _save(out_dir / "last.pt", model, cfg, steps=global_step, eval=metrics, train_time_s=elapsed,
+                      lam=objective.lam)  # fmt: skip
                 print(
                     f"[{global_step:>8d} kroków, {row['fps']:.0f}/s] trening: bez naruszeń {row['train_feasible']:.2f}, "
                     f"lambda {objective.lam:.2f} | walidacja: bez naruszeń {metrics['feasible']:.2f}, "

@@ -77,6 +77,12 @@ methods:
     info: prognoza doby, zdarzenia gdy wystąpią
     checkpoints: outputs/gnn_ppo_net3/seed*/best.pt
     effort: trening na sieci (albo zero-shot na nowej)
+  gnn_ppo_v2:   # experiment=pipeline_v2: profil prognozy, krytyk uprzywilejowany, krytyk kosztu, kształtowanie potencjałem
+    label: GNN + PPO v2
+    kind: RL
+    info: prognoza doby, zdarzenia gdy wystąpią
+    checkpoints: outputs/gnn_ppo_v2_net3/seed*/best.pt
+    effort: trening na sieci (albo zero-shot na nowej)
 
 # Metoda odniesienia do porównań parami: realny konkurent RL (online, ta sama prognoza).
 reference: mpc_forecast

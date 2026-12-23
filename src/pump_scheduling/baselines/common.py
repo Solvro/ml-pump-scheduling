@@ -72,8 +72,8 @@ def current_state(env: PumpSchedulingEnv, demand: str = "perfect", events: str =
     if events == "hindsight":
         day_events = env.events
     else:
-        now_h = env.time_s / 3600.0
-        day_events = [{**e, "end_h": float("inf")} for e in env.events if e["start_h"] <= now_h < e["end_h"]]
+        # ta sama reguła co w środowisku: zdarzenie działające w kroku, który zaczyna się teraz
+        day_events = [{**e, "end_h": float("inf")} for e in env.events if env.event_active(e, env.time_s)]
     return {
         "demand_scenario": env.demand_scenario if demand == "perfect" else env.demand_forecast,
         "tank_levels": env.tank_levels,

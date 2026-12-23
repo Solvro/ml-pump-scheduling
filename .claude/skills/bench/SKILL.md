@@ -13,7 +13,7 @@ Uruchamiaj z katalogu głównego repo.
 
 1. Nie może trwać trening (pilnuje tego też hook). Nie przerywaj cudzego procesu.
 2. Checkpointy: `ls outputs/gnn_ppo_net3/seed*/best.pt` (glob jest w `configs/benchmark.yaml`). Bez nich benchmark po cichu pomija GNN. Powiedz to użytkownikowi przed uruchomieniem.
-3. Wznawianie: gotowe `outputs/benchmark/<name>/jobs/*.csv` są pomijane, nawet jeśli od tego czasu zmienił się kod, config albo checkpoint. Gdy zmieniło się coś, co wpływa na wyniki, użyj nowego `name` (zalecane) albo za zgodą użytkownika `overwrite=true`, które przelicza też czasy. `overwrite` nie usuwa plików zadań, których nie ma już na liście, a raport wczytuje wszystkie `jobs/*.csv`: po usunięciu metody, sieci, seeda lub checkpointu konieczny jest nowy `name`.
+3. Wznawianie: gotowe `outputs/benchmark/<name>/jobs/*.csv` są pomijane, o ile ich `fingerprint` (config metody, env, sieci, scenariusza, checkpoint, `RESULTS_VERSION`) zgadza się z bieżącym; zmiany kodu nie są wykrywane, dopóki ktoś nie podniesie `RESULTS_VERSION` w `benchmark/runner.py`, a pliki sprzed odcisków są pomijane zawsze. Gdy zmieniło się coś, co wpływa na wyniki, użyj nowego `name` (zalecane) albo za zgodą użytkownika `overwrite=true`, które przelicza też czasy. `overwrite` nie usuwa plików zadań, których nie ma już na liście, a raport wczytuje wszystkie `jobs/*.csv`: po usunięciu metody, sieci, seeda lub checkpointu konieczny jest nowy `name`.
 4. `workers` dopasuj do komputera (domyślnie 12, dla 28 wątków).
 
 ## Uruchomienie

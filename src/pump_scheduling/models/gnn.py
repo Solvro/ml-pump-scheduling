@@ -24,6 +24,7 @@ from pump_scheduling.env import EDGE_FEATURES
 
 FLOW = EDGE_FEATURES.index("flow")
 IS_PUMP = EDGE_FEATURES.index("is_pump")
+AVAILABLE = EDGE_FEATURES.index("available")
 
 
 @dataclass
@@ -42,11 +43,13 @@ class GraphBatch:
     edge_graph: Tensor  # numer grafu każdej krawędzi
     pump_edges: Tensor  # indeksy krawędzi pomp (w kierunku z .inp), w kolejności env.pump_ids
     pump_graph: Tensor  # numer grafu każdej pompy
+    action_mask: Tensor  # na pompę: -1 decyduje polityka, 0 wymuszenie wyłączona, 1 wymuszenie włączona
     num_graphs: int
     # Odwrotności liczności do średnich (liczone raz na wsad, nie w każdej warstwie).
     inv_in_degree: Tensor  # 1 / liczba krawędzi wchodzących do węzła
     inv_graph_nodes: Tensor  # 1 / liczba węzłów grafu
     inv_graph_edges: Tensor  # 1 / liczba krawędzi grafu
+    privileged: Tensor | None = None  # (liczba grafów, PRIVILEGED_FEATURES), tylko w treningu, tylko dla krytyka
 
     @property
     def num_nodes(self) -> int:
@@ -55,7 +58,7 @@ class GraphBatch:
 
 def batch_graphs(observations: Sequence[Mapping[str, np.ndarray]], device: str | torch.device = "cpu") -> GraphBatch:
     """Skleja obserwacje ``PumpSchedulingEnv`` w ``GraphBatch``. Grafy mogą mieć różne rozmiary."""
-    nodes, edges, index, node_graph, edge_graph, pump_edges, pump_graph = [], [], [], [], [], [], []
+    nodes, edges, index, node_graph, edge_graph, pump_edges, pump_graph, masks = [], [], [], [], [], [], [], []
     node_offset = edge_offset = 0
     for g, obs in enumerate(observations):
         n, e, ei = obs["nodes"], obs["edges"], obs["edge_index"]
@@ -72,6 +75,10 @@ def batch_graphs(observations: Sequence[Mapping[str, np.ndarray]], device: str |
         pumps = np.flatnonzero(e[:, IS_PUMP] > 0.5)
         pump_edges.append(pumps + edge_offset)
         pump_graph.append(np.full(len(pumps), g))
+        if "action_mask" in obs:
+            masks.append(np.asarray(obs["action_mask"], np.float32))
+        else:  # obserwacja bez maski: wymuszone jest tylko wyłączenie pomp w awarii
+            masks.append(np.where(e[pumps, AVAILABLE] > 0.5, -1.0, 0.0).astype(np.float32))
         node_offset += n.shape[0]
         edge_offset += 2 * m
 
@@ -92,10 +99,16 @@ def batch_graphs(observations: Sequence[Mapping[str, np.ndarray]], device: str |
         edge_graph=tensor(edge_graph, torch.long),
         pump_edges=tensor(np.concatenate(pump_edges), torch.long),
         pump_graph=tensor(np.concatenate(pump_graph), torch.long),
+        action_mask=tensor(np.concatenate(masks), torch.float32),
         num_graphs=len(observations),
         inv_in_degree=tensor(inverse_count(edge_index[1], node_offset), torch.float32)[:, None],
         inv_graph_nodes=tensor(inverse_count(node_graph, len(observations)), torch.float32)[:, None],
         inv_graph_edges=tensor(inverse_count(edge_graph, len(observations)), torch.float32)[:, None],
+        privileged=(
+            tensor(np.stack([obs["privileged"] for obs in observations]), torch.float32)
+            if all("privileged" in obs for obs in observations)
+            else None
+        ),
     )
 
 
@@ -171,11 +184,13 @@ class GraphEncoder(nn.Module):
         super().__init__()
         self.node_in = nn.Sequential(mlp(node_dim, hidden, hidden), nn.LayerNorm(hidden))
         self.edge_in = nn.Sequential(mlp(edge_dim + 1, hidden, hidden), nn.LayerNorm(hidden))  # +1: reverse
+        self.global_dim = global_dim
         self.global_in = nn.Sequential(mlp(global_dim, hidden, hidden), nn.LayerNorm(hidden))
         self.blocks = nn.ModuleList(GNBlock(hidden, aggregation) for _ in range(layers))
 
     def forward(self, b: GraphBatch) -> tuple[Tensor, Tensor, Tensor]:
-        x, e, g = self.node_in(b.nodes), self.edge_in(b.edges), self.global_in(b.globals)
+        # Cechy globalne dopisywano na końcu listy: model z mniejszym global_dim bierze ich początek.
+        x, e, g = self.node_in(b.nodes), self.edge_in(b.edges), self.global_in(b.globals[:, : self.global_dim])
         for block in self.blocks:
             x, e, g = block(x, e, g, b)
         return x, e, g
@@ -186,6 +201,12 @@ class GNNActorCritic(nn.Module):
 
     ``share_encoder=False`` (domyślnie) daje osobne enkodery aktora i krytyka. W NerveNet
     (Wang i in., 2018) wspólne wagi polityki i funkcji wartości pogarszały PPO.
+
+    ``privileged_dim`` > 0: krytyk dostaje dodatkowo wektor ``PRIVILEGED_FEATURES`` (prawdziwy popyt,
+    przyszłe zdarzenia), którego aktor nie widzi (asymetryczny aktor-krytyk). Poza treningiem
+    wektora nie ma i krytyk dostaje zera; aktora to nie dotyczy.
+    ``cost_critic``: druga głowa wartości dla kosztu naruszeń (osobno od energii), do PPO-Lagrangian
+    z przewagą A_energia − λ·A_naruszenia.
     """
 
     def __init__(
@@ -197,12 +218,17 @@ class GNNActorCritic(nn.Module):
         layers: int = 4,
         share_encoder: bool = False,
         aggregation: str = "mean",
+        privileged_dim: int = 0,
+        cost_critic: bool = False,
     ):
         super().__init__()
         self.config = dict(
             node_dim=node_dim, edge_dim=edge_dim, global_dim=global_dim,
             hidden=hidden, layers=layers, share_encoder=share_encoder, aggregation=aggregation,
+            privileged_dim=privileged_dim, cost_critic=cost_critic,
         )  # fmt: skip
+        self.privileged_dim = int(privileged_dim)
+        self.n_values = 2 if cost_critic else 1
         self.actor_encoder = GraphEncoder(node_dim, edge_dim, global_dim, hidden, layers, aggregation)
         self.critic_encoder = (
             self.actor_encoder
@@ -210,7 +236,8 @@ class GNNActorCritic(nn.Module):
             else GraphEncoder(node_dim, edge_dim, global_dim, hidden, layers, aggregation)
         )
         self.pump_head = mlp(4 * hidden, hidden, 1)  # krawędź pompy, jej dwa węzły, globalny
-        self.value_head = mlp(3 * hidden, hidden, 1)  # globalny, średnia i maks. węzłów
+        # globalny, średnia i maks. węzłów (+ informacja uprzywilejowana); wyjście: energia (+ naruszenia)
+        self.value_head = mlp(3 * hidden + self.privileged_dim, hidden, self.n_values)
         # Jak w implementacjach PPO: start z polityką bliską losowej (p ≈ 0,5) i małą wartością.
         nn.init.orthogonal_(self.pump_head[-1].weight, gain=0.01)
         nn.init.zeros_(self.pump_head[-1].bias)
@@ -224,22 +251,45 @@ class GNNActorCritic(nn.Module):
         features = torch.cat([e[b.pump_edges], x[src], x[dst], g[b.pump_graph]], dim=-1)
         return self.pump_head(features).squeeze(-1)
 
-    def value(self, b: GraphBatch) -> Tensor:
+    def values(self, b: GraphBatch) -> Tensor:
+        """Wartości na graf, kształt (grafy, n_values): kolumna 0 energia, 1 naruszenia (``cost_critic``)."""
         x, _, g = self.critic_encoder(b)
-        pooled = [scatter_mean(x, b.node_graph, b.inv_graph_nodes), scatter_max(x, b.node_graph, b.num_graphs)]
-        return self.value_head(torch.cat([g, *pooled], dim=-1)).squeeze(-1)
+        inputs = [g, scatter_mean(x, b.node_graph, b.inv_graph_nodes), scatter_max(x, b.node_graph, b.num_graphs)]
+        if self.privileged_dim:
+            privileged = b.privileged if b.privileged is not None else g.new_zeros(b.num_graphs, self.privileged_dim)
+            inputs.append(privileged)
+        return self.value_head(torch.cat(inputs, dim=-1))
+
+    def value(self, b: GraphBatch) -> Tensor:
+        """Wartość głowy energii (jedynej, gdy nie ma ``cost_critic``)."""
+        return self.values(b)[:, 0]
 
     def act(self, b: GraphBatch, deterministic: bool = False) -> tuple[Tensor, Tensor, Tensor]:
-        """Zwraca akcje pomp (0/1, płasko po wszystkich grafach), log-prawdop. i wartość na graf."""
+        """Zwraca akcje pomp (0/1, płasko po wszystkich grafach), log-prawdop. i wartości na graf (``values``).
+
+        Pompa z wymuszonym stanem (``action_mask``, np. awaria)
+        dostaje ten stan i nie wchodzi do log-prawdop.: środowisko i tak go wymusi, więc losowanie
+        byłoby tylko szumem w gradiencie.
+        """
         dist = torch.distributions.Bernoulli(logits=self.logits(b), validate_args=False)  # walidacja synchronizuje GPU
+        free = (b.action_mask < -0.5).float()
         actions = (dist.probs > 0.5).float() if deterministic else dist.sample()
-        logprob = self._per_graph(dist.log_prob(actions), b)
-        return actions, logprob, self.value(b)
+        actions = free * actions + (1.0 - free) * (b.action_mask > 0.5).float()
+        logprob = self._per_graph(dist.log_prob(actions) * free, b)
+        return actions, logprob, self.values(b)
 
     def evaluate(self, b: GraphBatch, actions: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        """Log-prawdop. i entropia rozkładu łącznego na graf (suma po pompach) oraz wartość."""
+        """Log-prawdop. i entropia rozkładu łącznego na graf (suma po pompach bez wymuszenia) oraz wartości."""
         dist = torch.distributions.Bernoulli(logits=self.logits(b), validate_args=False)
-        return self._per_graph(dist.log_prob(actions), b), self._per_graph(dist.entropy(), b), self.value(b)
+        free = (b.action_mask < -0.5).float()
+        logprob = self._per_graph(dist.log_prob(actions) * free, b)
+        return logprob, self._per_graph(dist.entropy() * free, b), self.values(b)
+
+    def probs(self, b: GraphBatch) -> Tensor:
+        """Prawdopodobieństwo włączenia każdej pompy z uwzględnieniem wymuszeń (kolejność jak ``b.pump_edges``)."""
+        p = torch.sigmoid(self.logits(b))
+        free = b.action_mask < -0.5
+        return torch.where(free, p, (b.action_mask > 0.5).to(p.dtype))
 
     @staticmethod
     def _per_graph(per_pump: Tensor, b: GraphBatch) -> Tensor:
