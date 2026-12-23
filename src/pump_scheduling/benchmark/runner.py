@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import glob
+import hashlib
 import json
 import os
 import platform
@@ -28,6 +29,10 @@ from pump_scheduling.baselines import run_day
 from pump_scheduling.env import make_env
 
 from .scenarios import scenario_days
+
+# Wersja semantyki wyników: podnieść, gdy zmiana kodu zmienia wyniki przy tym samym configu
+# (wtedy wszystkie zadania liczą się od nowa przy wznowieniu).
+RESULTS_VERSION = 1
 
 # Przybliżony koszt doby dla metody (do kolejkowania: najdłuższe zadania startują pierwsze).
 _COST = {"ga": 30.0, "nsga2": 30.0, "mpc": 25.0}
@@ -52,6 +57,24 @@ def build_controller(
         OmegaConf.load(Path(config_dir) / "baseline" / f"{method['baseline']}.yaml"), method.get("overrides") or {}
     )
     return instantiate(root.baseline)
+
+
+def job_fingerprint(job: Mapping[str, Any]) -> str:
+    """Odcisk wszystkiego, od czego zależą wyniki zadania: configi metody, env, sieci, scenariusza, checkpoint."""
+    checkpoint = job.get("checkpoint")
+    stamp = os.path.getmtime(checkpoint) if checkpoint and os.path.exists(checkpoint) else None
+    keys = ("method_spec", "network_cfg", "env_cfg", "scenario", "scenario_spec", "days_limit", "warmup_days", "device")
+    payload = {k: job.get(k) for k in keys} | {"checkpoint": checkpoint, "mtime": stamp, "version": RESULTS_VERSION}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def _stored_fingerprint(path: Path) -> str | None:
+    """Odcisk z pliku wyników; ``""`` dla plików sprzed odcisków, None gdy pliku nie ma."""
+    if not path.exists():
+        return None
+    with open(path, encoding="utf-8", newline="") as f:
+        row = next(csv.DictReader(f), None)
+    return (row or {}).get("fingerprint") or ""
 
 
 def run_job(job: Mapping[str, Any]) -> str:
@@ -80,12 +103,15 @@ def run_job(job: Mapping[str, Any]) -> str:
                 "device": device,
                 "day": day.index,
                 "seed": day.seed,
+                "fingerprint": job_fingerprint(job),
                 **row,
             })  # fmt: skip
     finally:
         if hasattr(controller, "close"):
             controller.close()
         env.close()
+    if not rows:
+        raise ValueError(f"Scenariusz {job['scenario']} nie ma żadnej doby (days_limit={job.get('days_limit')})")
     out = Path(job["out_file"])
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".tmp")
@@ -150,7 +176,7 @@ def expand_jobs(cfg: DictConfig, config_dir: Path, out_dir: Path) -> tuple[list[
                         "scenario_spec": spec,
                         "days_limit": cfg.days_limit,
                         "out_file": str(out_dir / "jobs" / f"{name}{variant['suffix']}__{network}__{scenario}.csv"),
-                        "cost": _COST.get(method.get("baseline", ""), 1.0) * min(spec["days"], cfg.days_limit or spec["days"]),
+                        "cost": _COST.get(method.get("baseline", ""), 1.0) * min(spec["days"], spec["days"] if cfg.days_limit is None else cfg.days_limit),
                     })  # fmt: skip
                 if v_index == 0 and cfg.timing.days > 0:
                     spec = _container(cfg.scenarios[cfg.timing.scenario])
@@ -179,7 +205,16 @@ def _cuda_available() -> bool:
 
 def run_jobs(jobs: list[dict], workers: int, overwrite: bool) -> list[str]:
     """Liczy brakujące zadania równolegle. Zwraca opisy zadań, które się nie udały."""
-    pending = [j for j in jobs if overwrite or not Path(j["out_file"]).exists()]
+    pending, legacy = [], 0
+    for j in jobs:
+        stored = _stored_fingerprint(Path(j["out_file"]))
+        if stored == "":  # plik sprzed odcisków: zostaje (nie wiemy, z jakiego configu powstał)
+            legacy += 1
+        if overwrite or stored is None or (stored and stored != job_fingerprint(j)):
+            pending.append(j)
+    if legacy and not overwrite:
+        print(f"UWAGA: {legacy} plików wyników bez odcisku configu (sprzed tej wersji) jest pomijanych jako gotowe; "
+              "po zmianie configu lub kodu użyj overwrite=true albo nowego name")  # fmt: skip
     pending.sort(key=lambda j: -j.get("cost", 1.0))
     print(f"Zadania: {len(jobs)}, do policzenia: {len(pending)}, procesy: {workers}")
     failures: list[str] = []

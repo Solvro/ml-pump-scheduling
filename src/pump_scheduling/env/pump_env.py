@@ -27,7 +27,7 @@ NODE_FEATURES = (
     "is_tank",
     "is_reservoir",
     "elevation",  # (wysokość - najniższa wysokość w sieci) / 100 m
-    "pressure",  # ciśnienie / pressure_max, tylko złącza
+    "pressure",  # ciśnienie / pressure_max, tylko złącza; z ostatniego obliczenia hydrauliki (patrz niżej)
     "tank_level",  # poziom zbiornika jako ułamek zakresu [min, max]
     "tank_capacity",  # pojemność użyteczna zbiornika / dobowy popyt sieci
     "demand_forecast",  # prognoza popytu na bieżący krok (z prognozy doby) / największy popyt węzła
@@ -38,7 +38,7 @@ EDGE_FEATURES = (
     "is_pipe",
     "is_pump",
     "is_valve",
-    "flow",  # przepływ / średni całkowity popyt sieci (ze znakiem: + zgodnie z edge_index)
+    "flow",  # przepływ / średni całkowity popyt sieci (ze znakiem: + zgodnie z edge_index); jak "pressure"
     "status",  # rura i zawór: 1 otwarte, 0 zamknięte; pompa: prędkość (0 = wyłączona)
     "length",  # długość rury [km]
     "diameter",  # średnica rury [m]
@@ -46,6 +46,10 @@ EDGE_FEATURES = (
     "pump_flow",  # przepływ pompy w punkcie nominalnym / średni całkowity popyt sieci
     "available",  # pompa: 1 sprawna, 0 w awarii w najbliższym kroku; pozostałe połączenia: 0
 )
+# Ciśnienia i przepływy w obserwacji po kroku pochodzą z ostatniego obliczenia hydrauliki w tym kroku,
+# czyli z początku jego ostatniego podkroku, przy akcji z tego kroku (zwykle godzinę przed chwilą
+# obserwacji). Stanu na koniec kroku przy nowej akcji nie da się policzyć, zanim akcja zapadnie.
+# Poziomy zbiorników są już na koniec kroku.
 GLOBAL_FEATURES = (
     "hour_sin",
     "hour_cos",
@@ -54,6 +58,33 @@ GLOBAL_FEATURES = (
     "time_left",
     "forecast_scale",  # mnożnik popytu doby z prognozy (1 = popyt nominalny z pliku .inp)
     "forecast_rest",  # prognoza popytu sieci od teraz do końca doby / nominalny popyt całej doby
+    # Profil na PROFILE_STEPS kroków naprzód (indeks 0 = bieżący krok), 0 po końcu doby:
+    # prognoza popytu sieci / średni popyt sieci i cena / najwyższa cena taryfy.
+    "demand_ahead_0", "demand_ahead_1", "demand_ahead_2", "demand_ahead_3", "demand_ahead_4", "demand_ahead_5",
+    "demand_ahead_6", "demand_ahead_7", "demand_ahead_8", "demand_ahead_9", "demand_ahead_10", "demand_ahead_11",
+    "demand_ahead_12", "demand_ahead_13", "demand_ahead_14", "demand_ahead_15", "demand_ahead_16", "demand_ahead_17",
+    "demand_ahead_18", "demand_ahead_19", "demand_ahead_20", "demand_ahead_21", "demand_ahead_22", "demand_ahead_23",
+    "price_ahead_0", "price_ahead_1", "price_ahead_2", "price_ahead_3", "price_ahead_4", "price_ahead_5",
+    "price_ahead_6", "price_ahead_7", "price_ahead_8", "price_ahead_9", "price_ahead_10", "price_ahead_11",
+    "price_ahead_12", "price_ahead_13", "price_ahead_14", "price_ahead_15", "price_ahead_16", "price_ahead_17",
+    "price_ahead_18", "price_ahead_19", "price_ahead_20", "price_ahead_21", "price_ahead_22", "price_ahead_23",
+)
+# Pierwsze cechy globalne z wersji bez profilu: checkpointy z mniejszym ``global_dim`` dostają tylko je.
+N_BASE_GLOBALS = 7
+PROFILE_STEPS = 24
+
+# Informacja uprzywilejowana tylko dla krytyka w treningu (``privileged_features``), nigdy dla aktora:
+# prawdziwy popyt i przyszłe zdarzenia doby. Wartości „rest” liczą się od bieżącego kroku do końca doby.
+PRIVILEGED_FEATURES = (
+    "true_scale",  # rzeczywisty mnożnik popytu doby
+    "true_rest",  # rzeczywisty popyt sieci do końca doby / nominalny popyt doby
+    "outage_rest",  # pompo-kroki w awarii do końca doby / (liczba pomp × kroki doby)
+    "fire_rest",  # woda z pożarów do końca doby / nominalny popyt doby
+    "leak_rest",  # woda z wycieków (przy typowym ciśnieniu) do końca doby / nominalny popyt doby
+    "true_demand_ahead_0", "true_demand_ahead_1", "true_demand_ahead_2", "true_demand_ahead_3", "true_demand_ahead_4", "true_demand_ahead_5",
+    "true_demand_ahead_6", "true_demand_ahead_7", "true_demand_ahead_8", "true_demand_ahead_9", "true_demand_ahead_10", "true_demand_ahead_11",
+    "true_demand_ahead_12", "true_demand_ahead_13", "true_demand_ahead_14", "true_demand_ahead_15", "true_demand_ahead_16", "true_demand_ahead_17",
+    "true_demand_ahead_18", "true_demand_ahead_19", "true_demand_ahead_20", "true_demand_ahead_21", "true_demand_ahead_22", "true_demand_ahead_23",
 )
 
 # Ostrzeżenia EPANET: wynik jest policzony, ale sytuacja jest nietypowa (1 = solver nie zbiegł,
@@ -67,7 +98,8 @@ DEFAULT_DEMAND = {"episode_scale_std": 0.0, "node_scale_std": 0.0, "forecast_noi
 #   {"type": "pump_outage", "pump": id, "start_h": 6, "end_h": 12}       pompa niedostępna (wymuszone wyłączenie)
 #   {"type": "fire", "node": id, "flow_lps": 40, "start_h": 9, "end_h": 11}   dodatkowy stały pobór wody
 #   {"type": "leak", "node": id, "emitter": 2.0, "start_h": 3, "end_h": 24}   wyciek: emiter q = C * p^0.5 [L/s]
-# Zdarzenie działa od początku kroku, w którym wypada start_h, do kroku, w którym wypada end_h.
+# Zdarzenie działa w każdym kroku decyzyjnym, który zachodzi na przedział [start_h, end_h): od początku
+# kroku, w którym wypada start_h, do końca kroku, w którym wypada end_h (gdy end_h nie jest granicą kroku).
 EVENT_TYPES = ("pump_outage", "fire", "leak")
 DEFAULT_REWARD_WEIGHTS = {"pressure": 10.0, "tank": 1.0, "switch": 0.05, "final_level": 10.0}
 
@@ -167,6 +199,8 @@ class PumpSchedulingEnv(gym.Env):
                 "edges": spaces.Box(-np.inf, np.inf, (e, len(EDGE_FEATURES)), np.float32),
                 "edge_index": spaces.Box(0, n - 1, (2, e), np.int64),
                 "globals": spaces.Box(-np.inf, np.inf, (len(GLOBAL_FEATURES),), np.float32),
+                # na najbliższy krok: 0 = pompa wymuszenie wyłączona (awaria), -1 = decyduje akcja
+                "action_mask": spaces.Box(-1.0, 1.0, (p,), np.float32),
             }
         )
         if action_type == "onoff":
@@ -331,6 +365,7 @@ class PumpSchedulingEnv(gym.Env):
         dn = self._demand_nodes
         t_start, t_end = self._t, self._t + self.step_s
         energy_kwh = np.zeros(len(self._pump))
+        energy_cost = 0.0
         p_low = np.full(len(dn), np.inf)
         p_high = np.full(len(dn), -np.inf)
         full_l = deficit_l = leak_l = peak_kw = 0.0
@@ -351,6 +386,9 @@ class PumpSchedulingEnv(gym.Env):
             peak_kw = max(peak_kw, float(power_kw.sum()))
             dt = ep.nextH()  # przesuwa czas i aktualizuje poziomy zbiorników
             energy_kwh += power_kw * dt / 3600.0
+            # moc w podkroku jest stała, a taryfa godzinowa: średnia cena podkroku z podziałem na granicach
+            # godzin (EPANET nie tnie podkroków na granicach taryfy, np. Net1 ma wzorce co 2 h)
+            energy_cost += float(power_kw.sum()) * dt / 3600.0 * self._mean_price(self._t0 + t, dt)
             leak_l += leak * dt
             full_l += full * dt
             deficit_l += deficit * dt
@@ -361,7 +399,6 @@ class PumpSchedulingEnv(gym.Env):
         terminated = self._k >= self.n_steps
 
         price = self._price(self._t0 + t_start)
-        energy_cost = float(energy_kwh.sum()) * price
         energy_cost_norm = energy_cost / self._energy_ref
         pressure_deficit = _mean(np.clip(self.pressure_min - p_low, 0.0, None)) / self.pressure_min
         pressure_excess = _mean(np.clip(p_high - self.pressure_max, 0.0, None)) / self.pressure_max
@@ -385,7 +422,7 @@ class PumpSchedulingEnv(gym.Env):
         )
         info = {
             "time_h": (self._t0 + t_end) / 3600.0,
-            "price": price,
+            "price": price,  # cena na początku kroku
             "energy_kwh": float(energy_kwh.sum()),
             "energy_cost": energy_cost,
             "energy_cost_norm": energy_cost_norm,
@@ -434,6 +471,40 @@ class PumpSchedulingEnv(gym.Env):
         return self._final_target.copy()
 
     @property
+    def action_mask(self) -> np.ndarray:
+        """Wymuszenia na najbliższy krok: 0 = wyłączona (awaria), -1 = decyduje akcja."""
+        return np.where(self._availability(self._t0 + self._t), -1.0, 0.0).astype(np.float32)
+
+    def privileged_features(self) -> np.ndarray:
+        """Wektor ``PRIVILEGED_FEATURES`` dla krytyka w treningu: prawdziwy popyt i przyszłe zdarzenia."""
+        first = self._t0 // self.step_s  # first + k = krok od północy
+        remaining = np.arange(min(self._k, self.n_steps), self.n_steps)
+        steps = (first + remaining) % len(self._expected)
+        daily_l = max(float(self._expected.sum()), 1e-9)  # L/s × kroki; × step_s daje litry
+        true_rest = float((self._expected[steps] @ self._node_scale).sum()) * self._episode_scale / daily_l
+        outage = fire = leak = 0.0
+        leak_lps = np.sqrt(self._typical_pressure)
+        for k in remaining:
+            t_abs = self._t0 + k * self.step_s
+            for e in self._events:
+                if not self.event_active(e, t_abs):
+                    continue
+                if e["type"] == "pump_outage":
+                    outage += 1.0
+                elif e["type"] == "fire":
+                    fire += float(e["flow_lps"])
+                else:
+                    leak += float(e["emitter"]) * leak_lps
+        ahead = np.zeros(PROFILE_STEPS)
+        for i in range(PROFILE_STEPS):
+            k = self._k + i
+            if k < self.n_steps:
+                row = self._expected[(first + k) % len(self._expected)]
+                ahead[i] = float(row @ self._node_scale) * self._episode_scale / self._demand_scale
+        head = [self._episode_scale, true_rest, outage / (len(self._pump) * self.n_steps), fire / daily_l, leak / daily_l]
+        return np.concatenate([head, ahead]).astype(np.float32)
+
+    @property
     def pump_on(self) -> np.ndarray:
         return self._on.copy()
 
@@ -458,8 +529,8 @@ class PumpSchedulingEnv(gym.Env):
 
     @property
     def pump_available(self) -> np.ndarray:
-        """Które pompy są sprawne w bieżącym kroku."""
-        return self._available.copy()
+        """Które pompy są sprawne w kroku, który zaczyna się teraz (ten sam stan co cecha ``available``)."""
+        return self._availability(self._t0 + self._t)
 
     @property
     def demand_node_ids(self) -> list[str]:
@@ -470,6 +541,11 @@ class PumpSchedulingEnv(gym.Env):
     def mean_demand_lps(self) -> float:
         """Średni całkowity popyt sieci w dobie [L/s]."""
         return self._demand_scale
+
+    @property
+    def tank_refill_cost(self) -> np.ndarray:
+        """Koszt dopompowania pełnego zakresu każdego zbiornika (nominalna energia na m3 × najtańsza taryfa)."""
+        return self._tank_volume_m3 * self._refill_kwh_per_m3 * float(self.tariff.min())
 
     @property
     def energy_ref(self) -> float:
@@ -509,8 +585,17 @@ class PumpSchedulingEnv(gym.Env):
             parsed.append(e)
         return parsed
 
-    def _event_active(self, event: Mapping[str, Any], t_abs: float) -> bool:
-        return event["start_h"] * 3600.0 <= t_abs < event["end_h"] * 3600.0
+    def event_active(self, event: Mapping[str, Any], t_abs: float) -> bool:
+        """Czy zdarzenie działa w kroku decyzyjnym zaczynającym się w ``t_abs`` (sekundy od północy doby)."""
+        return event["start_h"] * 3600.0 < t_abs + self.step_s and t_abs < event["end_h"] * 3600.0
+
+    def _availability(self, t_abs: float) -> np.ndarray:
+        """Sprawne pompy w kroku zaczynającym się w ``t_abs``."""
+        available = np.ones(len(self._pump), dtype=bool)
+        for e in self._events:
+            if e["type"] == "pump_outage" and self.event_active(e, t_abs):
+                available[e["_index"]] = False
+        return available
 
     def _leak_active(self, node: int) -> bool:
         return self._ep.getnodevalue(node + 1, C.EN_EMITTER) > 0.0
@@ -522,7 +607,7 @@ class PumpSchedulingEnv(gym.Env):
         fire = dict.fromkeys(self._fire_demand, 0.0)
         leak = dict.fromkeys(self._leak_nodes, 0.0)
         for e in self._events:
-            if not self._event_active(e, t_abs):
+            if not self.event_active(e, t_abs):
                 continue
             if e["type"] == "pump_outage":
                 self._available[e["_index"]] = False
@@ -582,6 +667,17 @@ class PumpSchedulingEnv(gym.Env):
     def _price(self, t: float) -> float:
         return float(self.tariff[int(t // 3600) % len(self.tariff)])
 
+    def _mean_price(self, t: float, dt: float) -> float:
+        """Średnia cena w przedziale [t, t + dt] (taryfa stała w obrębie godziny)."""
+        if dt <= 0:
+            return self._price(t)
+        total, start, end = 0.0, t, t + dt
+        while start < end:
+            stop = min(end, (start // 3600 + 1) * 3600)
+            total += self._price(start) * (stop - start)
+            start = stop
+        return total / dt
+
     def _forecast(self) -> np.ndarray:
         """Prognoza popytu węzłów na bieżący krok z prognozy doby (bez pożarów i wycieków)."""
         k = (self._t0 // self.step_s + min(self._k, self.n_steps - 1)) % len(self._expected)
@@ -589,7 +685,7 @@ class PumpSchedulingEnv(gym.Env):
 
     def _forecast_rest(self) -> float:
         """Prognoza popytu sieci od bieżącego kroku do końca doby, jako ułamek nominalnego popytu doby."""
-        first = self._t0 // self.step_s
+        first = self._t0 // self.step_s  # first + k = krok od północy
         steps = (first + np.arange(min(self._k, self.n_steps), self.n_steps)) % len(self._expected)
         rest = float((self._expected[steps] @ self._fc_node_scale).sum()) * self._fc_scale
         return rest / max(float(self._expected.sum()), 1e-9)
@@ -606,13 +702,11 @@ class PumpSchedulingEnv(gym.Env):
         nodes[:, 7] = self._forecast() / self._node_demand_scale
         nodes[self._tank, 8] = self._final_target
         now = self._t0 + self._t
-        available = np.ones(len(self._pump), dtype=bool)
+        available = self._availability(now)
         for e in self._events:  # zdarzenia trwające w najbliższym kroku: te same, które zna MPC
-            if not self._event_active(e, now):
+            if not self.event_active(e, now) or e["type"] == "pump_outage":
                 continue
-            if e["type"] == "pump_outage":
-                available[e["_index"]] = False
-            elif e["type"] == "fire":
+            if e["type"] == "fire":
                 nodes[e["_index"], 9] += float(e["flow_lps"]) / self._demand_scale
             else:  # wyciek: odpływ emitera przy typowym ciśnieniu sieci
                 nodes[e["_index"], 9] += float(e["emitter"]) * np.sqrt(self._typical_pressure) / self._demand_scale
@@ -644,7 +738,21 @@ class PumpSchedulingEnv(gym.Env):
             ],
             dtype=np.float32,
         )
-        return {"nodes": nodes, "edges": edges, "edge_index": self.edge_index.copy(), "globals": globals_}
+        demand_ahead, price_ahead = np.zeros(PROFILE_STEPS, np.float32), np.zeros(PROFILE_STEPS, np.float32)
+        first = self._t0 // self.step_s  # first + k = krok od północy
+        for i in range(PROFILE_STEPS):
+            k = self._k + i
+            if k < self.n_steps:
+                row = self._expected[(first + k) % len(self._expected)]
+                demand_ahead[i] = float(row @ self._fc_node_scale) * self._fc_scale / self._demand_scale
+                price_ahead[i] = self._price(self._t0 + k * self.step_s) / price_max
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "edge_index": self.edge_index.copy(),
+            "globals": np.concatenate([globals_, demand_ahead, price_ahead]),
+            "action_mask": self.action_mask,
+        }
 
 
 def make_env(network: Mapping[str, Any], env: Mapping[str, Any]) -> PumpSchedulingEnv:

@@ -28,6 +28,8 @@ objective:
   ki: 0.01
   kd: 0.0
   lambda_max: 100.0
+  potential_shaping: 0.0  # waga kształtowania potencjałem Φ = wartość wody w zbiornikach względem celu (koszt jej
+                          # dopompowania po najtańszej taryfie), Φ = 0 na koniec doby; 0 = wyłączone
 
 # Doby treningowe: typy z configs/scenarios (seedy rozłączne z walidacją i testem)
 train_mix:              # udział typów dób

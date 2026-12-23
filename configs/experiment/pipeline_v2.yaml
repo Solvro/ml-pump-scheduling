@@ -1,0 +1,13 @@
+# @package _global_
+# Trening z rozszerzeniami z docs/models/gnn_ppo.md („Rozszerzenia”): profil prognozy popytu i cen
+# w obserwacji, krytyk z informacją uprzywilejowaną, osobna głowa wartości dla naruszeń
+# i kształtowanie potencjałem. Na walidacji Net3 (1 seed) bez zmiany ponad szum: docs/experiments/002-ablacja-poprawek.md.
+# Pełny trening, 5 seedów w katalogach metody gnn_ppo_v2 z configs/benchmark.yaml:
+#   uv run scripts/train.py -m experiment=pipeline_v2 seed=0,1,2,3,4 hydra.sweep.dir=outputs/gnn_ppo_v2_net3 'hydra.sweep.subdir=seed${seed}'
+model:
+  forecast_profile: true
+  privileged_critic: true
+  cost_critic: true
+algo:
+  objective:
+    potential_shaping: 1.0

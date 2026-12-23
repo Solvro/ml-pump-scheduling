@@ -6,7 +6,8 @@ Kod:
   [`scripts/train.py`](../../scripts/train.py);
 - configi: [`configs/model/gnn.yaml`](../../configs/model/gnn.yaml),
   [`configs/algo/ppo.yaml`](../../configs/algo/ppo.yaml), [`configs/train.yaml`](../../configs/train.yaml),
-  [`configs/scenarios/benchmark.yaml`](../../configs/scenarios/benchmark.yaml).
+  [`configs/scenarios/benchmark.yaml`](../../configs/scenarios/benchmark.yaml),
+  [`configs/experiment/`](../../configs/experiment/) (gotowe zestawy rozszerzeń).
 
 Tło i uzasadnienie decyzji: [przegląd literatury](../research/gnn_rl.md).
 
@@ -53,6 +54,11 @@ jeszcze pobierze. MPC z prognozą dostaje te same informacje wprost ze stanu śr
 metody mają tę samą klasę informacji ([benchmark](../benchmark/README.md#informacja-dostępna-dla-metod)).
 Zmiana listy cech unieważnia stare checkpointy.
 
+Ciśnienia i przepływy w obserwacji pochodzą z ostatniego obliczenia hydrauliki w zakończonym kroku
+(początek jego ostatniego podkroku, przy akcji z tego kroku, zwykle godzinę przed chwilą obserwacji).
+Poziomy zbiorników są już na koniec kroku. Stanu sieci przy nowej akcji nie da się policzyć, zanim
+akcja zapadnie.
+
 Prognozę popytu środowisko losuje raz przy `reset` (błąd mnożnika sieci i węzłów, σ = 0,1).
 Z tej samej prognozy korzysta MPC z `forecast: forecast`.
 
@@ -88,7 +94,11 @@ sklejeniu wektorów, ale nie powstaje tensor 4 × `hidden` na każdą krawędź:
 
 **Aktor**: dla każdej pompy ta sama sieć MLP dostaje `[krawędź pompy, węzeł ssawny, węzeł tłoczny,
 wektor globalny]` i zwraca logit rozkładu Bernoulliego (pompa włączona lub nie). Pompy są niezależne
-przy danym stanie. Prawdopodobieństwo akcji całej sieci to iloczyn po pompach.
+przy danym stanie. Prawdopodobieństwo akcji całej sieci to iloczyn po pompach. Pompa w awarii
+(cecha `available` = 0) dostaje akcję 0 i nie wchodzi do log-prawdopodobieństwa ani entropii:
+środowisko i tak ją wyłącza, więc jej losowanie dodawałoby tylko szum do gradientu w dobach z awarią.
+Opublikowane checkpointy (`outputs/gnn_ppo_net3`) trenowano jeszcze bez tego maskowania; ich
+działanie w ocenie się nie zmienia, bo środowisko wyłączało taką pompę niezależnie od akcji.
 
 **Krytyk**: osobny enkoder tej samej budowy (`share_encoder: false`), a na nim MLP na
 `[wektor globalny, średnia węzłów, maksimum węzłów]`.
@@ -173,6 +183,44 @@ Pliki w katalogu przebiegu:
 | `progress.csv` | co iterację: metryki dób treningowych (w tym odsetek bez naruszeń), λ, straty PPO, `approx_kl`, `clipfrac`, `explained_var`, kroki/s |
 | `eval.csv` | co `eval_every` iteracji: metryki na dobach walidacyjnych i wynik |
 | `best.pt`, `last.pt` | najlepszy (wg wyniku walidacji) i ostatni model z configiem przebiegu |
+
+## Rozszerzenia (opcjonalne)
+
+Domyślny config odtwarza opisany wyżej model. Rozszerzenia włącza się osobno.
+`experiment=pipeline_v2` (`configs/experiment/pipeline_v2.yaml`) włącza wszystkie cztery naraz;
+w benchmarku to metoda `gnn_ppo_v2` (checkpointy w `outputs/gnn_ppo_v2_net3/seed*`).
+
+Wyniki na Net3 (walidacja, 1 seed; [001](../experiments/001-pipeline-v2.md),
+[002](../experiments/002-ablacja-poprawek.md)): profil prognozy, krytyk uprzywilejowany, krytyk
+kosztu i kształtowanie potencjałem, osobno i razem, nie zmieniają wyniku ponad szum. Przy stałej
+taryfie i stałym kształcie popytu profil nie niesie nowej informacji. Pełnej oceny (5 seedów,
+500 tys. kroków, doby testowe) jeszcze nie liczyliśmy. Dwa inne warianty sprawdziliśmy i usunęliśmy:
+minimalny czas pracy i postoju pomp 2 h (przełączenia ok. 15 → 9 na dobę, ale 48% dób bez naruszeń
+wobec 56%) i rollout w chwili decyzji na modelu z prognozą (38% wobec 56%: planowanie na prognozie
+wybiera akcje na granicy ograniczeń, jak MPC); szczegóły w [002](../experiments/002-ablacja-poprawek.md).
+
+| rozszerzenie | gdzie | co robi |
+|---|---|---|
+| profil prognozy | `model.forecast_profile: true` | wektor globalny rośnie o 48 cech: prognoza popytu sieci (`demand_ahead_0..23`, względem średniego popytu) i cena (`price_ahead_0..23`, względem najwyższej) na 24 kroki naprzód, 0 po końcu doby. Ta sama informacja co prognoza doby i taryfa, tylko rozpisana w czasie |
+| krytyk z informacją uprzywilejowaną | `model.privileged_critic: true` | krytyk dostaje w treningu `PRIVILEGED_FEATURES`: rzeczywisty mnożnik popytu, rzeczywisty popyt do końca doby i jego profil na 24 kroki, pompo-kroki awarii, wodę z pożarów i wycieków do końca doby. Aktor tego nie widzi, więc klasa informacji polityki się nie zmienia; poza treningiem krytyk dostaje zera |
+| osobny krytyk naruszeń | `model.cost_critic: true` | druga głowa wartości dla kosztu naruszeń c; przewaga polityki = A_r − λ·A_c, każda część z własną normalizacją zwrotu; strata krytyka to suma po głowach. Bez tego jedna głowa uczy się sygnału r − λ·c, który zmienia się razem z λ |
+| kształtowanie potencjałem | `algo.objective.potential_shaping` (waga) | do części energii dochodzi F = Φ(s') − Φ(s), Φ = waga × wartość wody w zbiornikach ponad poziom docelowy (koszt jej dopompowania po najtańszej taryfie), Φ = 0 na koniec doby. Przy gamma = 1 suma F w dobie jest stała (−Φ(s0)), więc optymalna polityka się nie zmienia |
+
+Profil prognozy dopisano na końcu `GLOBAL_FEATURES`: model z mniejszym `global_dim` (stare
+checkpointy) bierze tylko pierwsze 7 cech, więc dalej się wczytuje. Checkpointy zapisują λ z końca
+treningu (`lam`).
+
+Pełny trening (5 seedów; na RTX 4070 Ti ok. 36 min dla 5 przebiegów naraz, na CPU kilka godzin),
+potem benchmark (osobno, po treningu):
+
+```bash
+uv run scripts/train.py -m experiment=pipeline_v2 seed=0,1,2,3,4 hydra.sweep.dir=outputs/gnn_ppo_v2_net3 'hydra.sweep.subdir=seed${seed}'
+uv run scripts/benchmark.py name=v2
+uv run scripts/benchmark.py name=v2 reference=gnn_ppo report_only=true
+```
+
+Pierwszy benchmark liczy wszystkie metody (w tym `gnn_ppo_v2`) i porównuje parami z `mpc_forecast`;
+drugi przebudowuje raport z porównaniem parami względem obecnej polityki `gnn_ppo`.
 
 ## Strojenie
 
@@ -288,9 +336,10 @@ Wnioski:
 
 - Tylko akcje on/off. Sterowanie prędkością (`action_type: speed`) wymaga głowicy z rozkładem
   ciągłym, np. Beta.
-- Brak filtra bezpieczeństwa (`configs/safety/none.yaml`). Propozycja przewiduje maskowanie akcji
-  i przejście na reguły poziomowe; naiwne wymuszenie pomp pod koniec doby pogarsza wynik, więc
-  filtr musiałby planować (np. krótkie MPC tylko w ostatnich godzinach).
+- Brak osobnego filtra bezpieczeństwa (`configs/safety/none.yaml`). Propozycja przewiduje maskowanie
+  akcji i przejście na reguły poziomowe; naiwne wymuszenie pomp pod koniec doby pogarsza wynik, więc
+  filtr musi planować. Rollout na modelu z prognozą (wybór akcji przez symulację do północy) pogorszył
+  wynik ([002](../experiments/002-ablacja-poprawek.md)).
 - Polityka przegrywa z NSGA-II na dobach, które wymagają planu z wyprzedzeniem kilku godzin.
   Kierunki: uczenie z demonstracji NSGA-II (behavioral cloning jako start PPO), polityka z pamięcią
   (np. GRU na wektorze globalnym) albo krytyk z dłuższym kontekstem.

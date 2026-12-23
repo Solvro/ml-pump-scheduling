@@ -13,6 +13,8 @@ Status: ✅ hipoteza potwierdzona, ❌ odrzucona, ➖ nierozstrzygnięta, ⏹ pr
 
 | nr | data | hipoteza | status | wniosek |
 |---|---|---|---|---|
+| [001](001-pipeline-v2.md) | 2026-12-23 | cztery rozszerzenia naraz (profil, krytyk uprzywilejowany, krytyk kosztu, kształtowanie potencjałem) poprawiają GNN + PPO na Net3 | ⏹ | walidacja 54,7% ± 2,2 (5 seedów, w tym 4 przerwane) wobec ok. 58–59%: brak poprawy, profil nie niesie nowej informacji przy stałej taryfie |
+| [002](002-ablacja-poprawek.md) | 2026-12-23 | ablacja pojedynczych zmian z gałęzi gnn_single, 1 seed, 200 tys. kroków | ❌ | żadna zmiana nie przekracza progu (B–E, G: ±1 doba wobec 50/90); min. czas pracy: przełączenia 14,8 → 8,7 za −7 dób; rollout z prognozą szkodzi (37,8% wobec 55,6%) |
 
 ## Wcześniejsze próby (przed założeniem dziennika)
 
