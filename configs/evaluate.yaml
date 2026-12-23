@@ -1,14 +1,19 @@
-# Ocena baseline'u na dniach testowych, np.:
-#   uv run scripts/evaluate.py baseline=mpc days=5
+# Ocena jednego modelu albo baseline'u na dobach scenariuszy benchmarku, np.:
 #   uv run scripts/evaluate.py checkpoint=outputs/<data>/<godzina>/best.pt
-# Wyniki dla każdej doby trafiają do outputs/<data>/<godzina>/results.csv.
+#   uv run scripts/evaluate.py baseline=mpc baseline.forecast=forecast workers=8
+#   uv run scripts/evaluate.py checkpoint=... split=validation        # strojenie: doby walidacyjne, nie testowe
+#   uv run scripts/evaluate.py baseline=rules days_limit=3 only=[normal,fire]   # szybki test
+# Wyniki: outputs/<data>/<godzina>/results.csv (doby) i summary.csv (scenariusze i łącznie).
 defaults:
   - network: net3
   - env: default
+  - scenarios: benchmark   # te same doby co w benchmarku (configs/scenarios/benchmark.yaml)
   - safety: none
   - baseline: rules
   - _self_
 
 checkpoint: null   # ścieżka do polityki RL (np. outputs/.../best.pt); gdy podana, baseline jest pomijany
-days: 30           # protokół: co najmniej 30 dni testowych
-seed: 1000         # doby testowe to seedy seed..seed+days-1, te same dla wszystkich metod
+split: test        # test = doby benchmarku | validation = te same scenariusze z seedami walidacji RL (do strojenia)
+days_limit: null   # maks. liczba dób na scenariusz (szybki test); null = wszystkie (90 dób na sieć)
+only: null         # lista scenariuszy, np. [normal, pump_outage]; null = wszystkie
+workers: 1         # procesy równoległe; >1 przyspiesza MPC i GA, ale zaburza pomiar czasu decyzji

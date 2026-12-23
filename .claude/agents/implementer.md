@@ -24,7 +24,7 @@ Implementujesz zmiany w repozytorium badawczym o sterowaniu pompami (RL, GNN, EP
 - Metoda czyta tylko informację ze swojej klasy: online przez `current_state(env, demand="forecast", events="known")`, RL tylko z obserwacji.
 - Harmonogram z modelu uproszczonego (MILP) oceniaj po odtworzeniu w EPANET, a nie po wartości celu solvera.
 - Zmiana `*_FEATURES` unieważnia checkpointy: rób ją tylko, gdy jest w planie.
-- Próby i strojenie na dobach walidacyjnych, nie testowych. `scripts/evaluate.py` domyślnie bierze doby testowe: dodaj `seed=51000` (zwykłe doby walidacyjne). Inne scenariusze: `validation_days` z `benchmark/scenarios.py`.
+- Próby i strojenie na dobach walidacyjnych, nie testowych. `scripts/evaluate.py` domyślnie bierze doby testowe: dodaj `split=validation`.
 
 ## Czego nie robisz
 

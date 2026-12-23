@@ -31,18 +31,23 @@ Opcje opisuje docstring `PumpSchedulingEnv.reset`.
 ## Uruchamianie
 
 ```bash
-uv run scripts/evaluate.py baseline=rules days=30
-uv run scripts/evaluate.py baseline=mpc baseline.forecast=forecast days=10
-uv run scripts/evaluate.py network=net1 baseline=ga
-uv run scripts/evaluate.py -m baseline=rules,mpc,ga,nsga2 days=30   # kilka naraz
+uv run scripts/evaluate.py baseline=rules
+uv run scripts/evaluate.py baseline=mpc baseline.forecast=forecast workers=8
+uv run scripts/evaluate.py network=net1 baseline=ga workers=8
+uv run scripts/evaluate.py baseline=rules days_limit=3 only=[normal,fire]   # szybki test
+uv run scripts/evaluate.py -m baseline=rules,mpc,ga,nsga2                    # kilka naraz
 ```
 
-- Doby testowe to seedy `seed .. seed+days-1` (domyślnie od 1000). Każda metoda dostaje te same doby:
-  ten sam scenariusz popytu i te same poziomy startowe.
-- Skrypt wypisuje metryki każdej doby oraz średnią ± odchylenie standardowe.
-  Wyniki trafiają do `outputs/<data>/<godzina>/results.csv`, a przy `-m` do `multirun/...`.
-- Domyślna sieć to Net3, a domyślne `days: 30` to minimum z protokołu
-  ([`configs/evaluate.yaml`](../../configs/evaluate.yaml)).
+- Skrypt ocenia jedną metodę na dobach scenariuszy benchmarku (zwykłe, wysoki i niski popyt, niskie
+  zbiorniki, awaria pompy, pożar, wyciek; 90 dób na sieć) tymi samymi metrykami, bez porównań
+  z innymi metodami. Każda metoda dostaje te same doby. Porównania liczy
+  [benchmark](../benchmark/README.md).
+- Wypisuje podsumowanie na scenariusz i łącznie (odsetek dób bez naruszeń z 95% przedziałem ufności,
+  naruszenia, koszt skorygowany, przełączenia, czas decyzji). Wyniki trafiają do
+  `outputs/<data>/<godzina>/results.csv` (doby) i `summary.csv`, a przy `-m` do `multirun/...`.
+- `days_limit` skraca każdy scenariusz, `only` wybiera scenariusze, `split=validation` bierze doby
+  walidacyjne (do strojenia), `workers` liczy doby w kilku procesach (MPC i GA są wtedy szybsze, ale
+  czas decyzji mniej dokładny). Ustawienia: [`configs/evaluate.yaml`](../../configs/evaluate.yaml).
 
 ## Metryki (kolumny `results.csv`)
 

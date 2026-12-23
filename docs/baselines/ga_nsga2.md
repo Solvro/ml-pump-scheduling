@@ -68,7 +68,7 @@ na dobę. Obecne sformułowanie na 29 z 30 dób testowych Net3 daje 0 naruszeń 
 
 Budżet to około `pop_size × n_gen` = 3000 symulacji doby, czyli około 10 s planowania na dobę na Net3.
 
-Przykład: `uv run scripts/evaluate.py baseline=nsga2 baseline.n_gen=100 days=5`.
+Przykład: `uv run scripts/evaluate.py baseline=nsga2 baseline.n_gen=100 days_limit=1 workers=7`.
 
 ## Ograniczenia
 

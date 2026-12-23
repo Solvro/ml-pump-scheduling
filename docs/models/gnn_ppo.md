@@ -170,7 +170,7 @@ Windows przenosi pamięć GPU do RAM-u i wszystko zwalnia ok. 5×. Na CPU trenin
 uv run scripts/train.py                              # Net3, seed 0, 500 tys. kroków
 uv run scripts/train.py seed=3 hydra.run.dir=outputs/gnn_ppo_net3/seed3
 uv run scripts/train.py algo.objective.type=env      # nagroda środowiska zamiast celu z karami
-uv run scripts/evaluate.py checkpoint=outputs/<data>/<godzina>/best.pt   # 30 dób testowych
+uv run scripts/evaluate.py checkpoint=outputs/<data>/<godzina>/best.pt   # doby testowe benchmarku (split=validation do strojenia)
 ```
 
 Pięć seedów z protokołu uruchamiamy jako pięć osobnych procesów (`-m seed=0,1,2,3,4` liczy je

@@ -19,6 +19,14 @@ uv run scripts/benchmark.py report_only=true                # tylko raport z pol
 uv run scripts/benchmark.py networks=[net3] workers=8       # zwykłe nadpisania Hydry
 ```
 
+Do sprawdzenia jednej metody, bez porównań i wyroczni, służy `scripts/evaluate.py`
+(funkcja `pump_scheduling.benchmark.evaluate`): te same doby i metryki, podsumowanie na scenariusz.
+
+```bash
+uv run scripts/evaluate.py checkpoint=outputs/<katalog>/best.pt          # polityka RL
+uv run scripts/evaluate.py baseline=mpc baseline.forecast=forecast workers=8
+```
+
 Pełny przebieg (6 metod, 5 seedów polityki RL, 2 sieci, 7 scenariuszy, 90 dób na sieć) zajmuje
 ok. 25 min na stacji z 28 wątkami CPU. Najdroższe są MPC (ok. 0,4 s na decyzję na Net3) i GA/NSGA-II
 (ok. 11 s planowania na dobę); polityka RL liczy się w kilka sekund na scenariusz.

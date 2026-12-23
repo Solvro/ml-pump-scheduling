@@ -116,7 +116,7 @@ na bieżący krok, MPC na cały horyzont. Dlatego benchmark porównuje RL parami
 
 Błąd prognozy ustawia się w środowisku: `env.demand.forecast_noise_std` (domyślnie 0,1).
 
-Przykład: `uv run scripts/evaluate.py baseline=mpc baseline.forecast=forecast days=10`.
+Przykład: `uv run scripts/evaluate.py baseline=mpc baseline.forecast=forecast days_limit=2 workers=7`.
 
 ## Ograniczenia
 

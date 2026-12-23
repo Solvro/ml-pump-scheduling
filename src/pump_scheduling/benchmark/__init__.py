@@ -7,12 +7,24 @@ from pathlib import Path
 
 from omegaconf import DictConfig, OmegaConf
 
+from .evaluate import evaluate, evaluation_days, summarize
 from .metrics import METRICS, Metric
 from .report import write_report
 from .runner import expand_jobs, run_job, run_jobs, write_meta
 from .scenarios import Day, scenario_days
 
-__all__ = ["METRICS", "Day", "Metric", "run_benchmark", "run_job", "scenario_days", "write_report"]
+__all__ = [
+    "METRICS",
+    "Day",
+    "Metric",
+    "evaluate",
+    "evaluation_days",
+    "run_benchmark",
+    "run_job",
+    "scenario_days",
+    "summarize",
+    "write_report",
+]
 
 
 def run_benchmark(cfg: DictConfig, config_dir: Path, repo_dir: Path) -> Path:
